@@ -22,8 +22,8 @@ All notable changes to this project will be documented in this file.
 - **push-gate: comments were read as part of the command.** The apostrophes of two comments
   made a pair of quotes that hid the commands between them, such as a push with
   `--no-verify`. The other way round, `gh pr view` after `# don't` was denied. Comments are
-  now left out before the command is parsed. A `#` that may not start one, as in
-  `${x:-a # }`, stays, so that what follows it is still checked.
+  now left out before the command is parsed, except inside parentheses and where the `#`
+  may not start one, as in `${x:-a # }`.
 
 ### Changed
 - **push-gate: a denial for text that cannot be read says what to do**: write the file in an
@@ -45,6 +45,10 @@ All notable changes to this project will be documented in this file.
 - The text a post takes from an unquoted heredoc (`<<EOF`) or a shell variable (`-b "$X"`)
   is checked as written, not as the shell expands it. #7 lists this and other forms that
   are not checked yet.
+- Comments inside `( ... )` and an unquoted `$( ... )` are still read as part of the
+  command, so two with an apostrophe can hide what is between them. After a `#` that may
+  not start a comment, as in `(( 2 #1 ))`, a quoted substitution on the same line is not
+  checked. Both are as before (#7).
 - A `cd` in a subshell (`(cd x && ...)`) is taken to last for the rest of the command, as
   before.
 
