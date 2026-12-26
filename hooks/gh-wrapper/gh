@@ -8,7 +8,8 @@ commands before it in the same call have already run.
 
 Used only when "gh_wrapper" is true in the ccguard config (install_gh_wrapper.py puts this
 folder on PATH). Anything but a post is passed on without reading stdin. The real gh is
-the next one on PATH after this folder. Exit 1 denies; otherwise the status is gh's own.
+the next one on PATH after this folder. Exit 1 denies,
+127 means there is no other gh; otherwise the status is gh's own.
 """
 
 import os

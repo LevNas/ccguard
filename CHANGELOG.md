@@ -28,9 +28,9 @@ All notable changes to this project will be documented in this file.
 
 ### Known
 - Forms 10 to 17 of #7 are as before.
-- Not recognized as posts, by either check: options before the action
-  (`gh -R <repo> pr comment`), aliases such as `gh gist new`, and the files of
-  `gh pr create --template`.
+- Not checked, by either check: options before the action (`gh -R <repo> pr comment`),
+  aliases such as `gh gist new`, short options joined into one word (`gh pr create -dF
+  <file>`), and the files of `gh pr create --template`.
 - Not tried on macOS, or with Claude's PowerShell tool.
 
 ## [0.3.2] - 2026-12-26

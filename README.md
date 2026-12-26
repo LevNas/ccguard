@@ -106,7 +106,8 @@ substitutions then work, because there is nothing left to guess.
   a session starts, resumes or is compacted still follows those rules.
 - **What stays denied by the text** is a post that would not reach the wrapper: `gh` by its
   path, `PATH` or `HOME` changed in the call, an alias or function named `gh`, or `gh` inside
-  `sudo`, `nix`, `mise`, `ssh`, `docker`, a login shell and the like. Reads are not affected.
+  `sudo`, `nix`, `mise`, `ssh`, `docker`, a login shell and the like. Reads pass; a
+  `gh api graphql` query counts as a post there.
 - **A denial comes in the middle of a call.** Commands before the post have already run; the
   message says so.
 - **Not seen**: a program that posts without `gh` (`curl`), and a script that calls `gh` by its

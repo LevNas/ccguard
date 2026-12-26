@@ -497,31 +497,55 @@ NEEDED = r"(PATH|path|HOME|XDG_CONFIG_HOME)"
 SETS_ENV = re.compile(NEEDED + r"\+?=")
 EMPTIES_ENV = re.compile(r"-|-[A-Za-z0]*i[A-Za-z0]*|--ignore-environment|-P.*|(-u|--unset=)" + NEEDED)
 READS_PROFILE = re.compile(r"-[A-Za-z]*[li][A-Za-z]*|--login")
+# Options whose value is the next word, so that the options after it are read as well.
+ENV_VALUES = re.compile(r"-[A-Za-z0]*[uCSaP]|--(unset|chdir|split-string|argv0)")
+SHELL_VALUES = re.compile(r"[-+][A-Za-z]*[oO]|--(rcfile|init-file)")
+DEFINES_GH = re.compile(r"(?<![\w./-])gh\s*\(\s*\)")
+PRINTS = {"echo", "printf", "grep", "egrep", "fgrep", "rg"}
 AROUND = ("This `gh` post would not go through ccguard's gh wrapper, which checks what it sends: "
           "gh is named by its path, PATH or HOME is changed, or another command runs it "
           "elsewhere. Run it as plain `gh`, in a call that leaves PATH and HOME alone.")
 
 
+def options(words, takes_value):
+    """(option, its value or "") for the options at the start of `words`."""
+    words = iter(words)
+    for word in words:
+        if word[:1] not in ("-", "+"):
+            return
+        yield word, next(words, "") if takes_value.fullmatch(word) else ""
+
+
+def left_at(words):
+    """The index of the first word after which a `gh` may not be the wrapper, or None. The
+    words of a string that a shell may run are read the same way, in one row."""
+    declares = names_gh = False
+    for k, word in enumerate(words):
+        name = name_of(word)
+        declares = declares or word in DECLARES
+        if (name in ELSEWHERE or SETS_ENV.match(word)
+                or declares and re.fullmatch(NEEDED, word)
+                or names_gh and re.match(r"gh(=|$)", word)):
+            return k
+        names_gh = word in ("alias", "function") or names_gh and word.startswith("-")
+        if name == "env":
+            around = any(EMPTIES_ENV.fullmatch(o) or o in ("-u", "--unset") and re.fullmatch(NEEDED, v)
+                         for o, v in options(words[k + 1:], ENV_VALUES))
+        elif word in ("command", "hash"):  # command -p: the default PATH; hash -p: a path for gh
+            around = any("p" in o for o, _ in options(words[k + 1:], re.compile("(?!)")))
+        elif name in SHELLS:
+            around = any(READS_PROFILE.fullmatch(o) or v in ("login", "interactive")
+                         for o, v in options(words[k + 1:], SHELL_VALUES))
+        else:
+            continue
+        if around:
+            return k
+    return None
+
+
 def goes_around(before):
     """Whether a `gh` that follows these words in a command may not be the wrapper."""
-    for k, word in enumerate(before):
-        name = name_of(word)
-        if name in ELSEWHERE or SETS_ENV.match(word):
-            return True
-        if name != "env" and word != "command" and name not in SHELLS:
-            continue
-        rest = before[k + 1:]
-        flags = list(takewhile(lambda w: w.startswith("-"), rest))
-        if name == "env":
-            around = (any(EMPTIES_ENV.fullmatch(f) for f in flags)
-                      or any(a == "-u" and re.fullmatch(NEEDED, b) for a, b in zip(rest, rest[1:])))
-        elif name in SHELLS:
-            around = any(READS_PROFILE.fullmatch(f) for f in flags)
-        else:
-            around = any("p" in f for f in flags)
-        if around:
-            return True
-    return False
+    return left_at(before) is not None
 
 
 def changes_gh(words, cmd, following):
@@ -538,21 +562,33 @@ def changes_gh(words, cmd, following):
                 or name_of(name) == "direnv" and {"hook", "export"} & set(args))
 
 
+def string_goes_around(text, before=(), path_counts=True):
+    """Whether a shell given `text` after the words `before` would run a gh post that does
+    not go through the wrapper. `path_counts`: also for gh named by its path."""
+    inner = [w for w in re.split(r"[\s;&|(){}`'\"]+", text) if w]
+    posts = [j for j, w in enumerate(inner) if w.endswith("gh") and name_of(w) == "gh"
+             and gh_subcommand(inner[j + 1:j + 3]) and writes(inner[j + 1:])]
+    if not posts:
+        return False
+    if WRAPPER.left or DEFINES_GH.search(text) or path_counts and any(inner[j] != "gh" for j in posts):
+        return True
+    at = left_at([*before, *inner])
+    return at is not None and at < len(before) + posts[-1]
+
+
 def check_around(words, cmd):
     """With the wrapper in force: deny a gh post that would not go through it."""
     start = len(words) - len(cmd)
+    path_counts = name_of(cmd[0]) not in PRINTS
     for k in range(start, len(words)):
-        # The command itself from here on, or the words of a string another command may run.
-        inner = re.split(r"[\s;&|()`'\"]+", words[k])
-        for run, j in ([words[k].strip("`"), *words[k + 1:k + 3]], None), *(
-                (inner[j:j + 3], j) for j, w in enumerate(inner) if w.endswith("gh")):
-            if name_of(run[0]) != "gh" or not gh_subcommand(run[1:]):
-                continue
-            args = words[k + 1:] if j is None else inner[j + 1:]
-            if writes(args) and (WRAPPER.left or run[0] != "gh" or goes_around(words[:k])):
+        word = words[k].strip("`")
+        if name_of(word) == "gh":
+            if writes(words[k + 1:]) and (WRAPPER.left or word != "gh" or goes_around(words[:k])):
                 raise Deny(AROUND)
-        if k == start and name_of(cmd[0]) == "gh":
-            return  # what follows is gh's own text
+            if k == start:
+                return  # what follows is gh's own text
+        elif "gh" in word and string_goes_around(word, words[:k], path_counts):
+            raise Deny(AROUND)
 
 
 def check_inside(text, before, cwd, depth, bodies, same_shell=False):
@@ -624,7 +660,8 @@ def restore_hooks():
 def pushes_or_posts(command):
     """What is denied when it cannot be parsed. A post the wrapper checks is not."""
     return ((GIT.search(command) and re.search(r"\bpush\b", command))
-            or not WRAPPER.in_force and GH_WRAPPED.search(" " + command))
+            or (string_goes_around(command) if WRAPPER.in_force
+                else GH_WRAPPED.search(" " + command)))
 
 
 def check_substitution(body, cwd, depth, bodies):

@@ -69,15 +69,15 @@ def writes(args):
     sub = gh_subcommand(args)
     if not sub or sub[0] != "api":
         return bool(sub)
+    method, fields = None, False
     for i, a in enumerate(args):
         name, _, value = a.partition("=")
         if a[:2] in ("-f", "-F") or name in ("--raw-field", "--field", "--input"):
-            return True
-        if a[:2] == "-X" or name == "--method":
-            method = value or a[2:] if a[:2] == "-X" else value
-            if (method or "".join(args[i + 1:i + 2])).upper() != "GET":
-                return True
-    return False
+            fields = True
+        elif a[:2] == "-X" or name == "--method":
+            value = a[2:] if a[:2] == "-X" else value
+            method = (value or "".join(args[i + 1:i + 2])).lstrip("=").upper()
+    return method != "GET" if method else fields
 
 
 def read_post(args):

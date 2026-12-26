@@ -5,8 +5,8 @@ Does nothing unless "gh_wrapper" is true in the ccguard config: the wrapper stan
 command the user has installed. A plugin's bin/ folder would come after the user's own PATH,
 so the line goes to CLAUDE_ENV_FILE, which Claude Code runs before every Bash command.
 
-Writing the line does not prove that the wrapper is in use (lib/gh_wrapper.py does), so a
-problem here leaves push-gate.py's text check in force, and is said once.
+Writing the line does not prove that the wrapper is in use (lib/gh_wrapper.py does), so when
+it cannot be written, push-gate.py's text check stays in force. Any problem is said once.
 """
 
 import json
@@ -17,7 +17,7 @@ import sys
 sys.path.insert(0, os.path.join(os.path.dirname(os.path.abspath(__file__)), "lib"))
 
 from ccguard_content import Deny, gh_wrapper_enabled  # noqa: E402
-from gh_wrapper import WRAPPER, forget  # noqa: E402
+from gh_wrapper import RECORDS, WRAPPER, forget  # noqa: E402
 
 
 def put_first_on_path(env_file):
@@ -29,13 +29,24 @@ def put_first_on_path(env_file):
             f.write(line if not text or text.endswith("\n") else "\n" + line)
 
 
+def say(text):
+    print(json.dumps({"hookSpecificOutput": {"hookEventName": "SessionStart",
+                                             "additionalContext": f"ccguard: {text}"}}))
+
+
 def main():
     try:
         session = json.load(sys.stdin).get("session_id")
     except (ValueError, AttributeError):
         session = None
+    stale = ""
     try:
         forget(session)
+    except OSError as e:
+        stale = (f"the record of an earlier start of this session could not be removed "
+                 f"({e.__class__.__name__}), so gh posts may go unchecked. Ask the user to "
+                 f"check {RECORDS}.")
+    try:
         if not gh_wrapper_enabled():
             return 0
         env_file = os.environ.get("CLAUDE_ENV_FILE")
@@ -44,11 +55,11 @@ def main():
         put_first_on_path(env_file)
     except (Deny, OSError) as e:
         reason = str(e) if isinstance(e, Deny) else e.__class__.__name__
-        print(json.dumps({"hookSpecificOutput": {
-            "hookEventName": "SessionStart",
-            "additionalContext": f"ccguard: the gh wrapper is not in use ({reason}). gh posts "
-                                 "are checked from the command text instead.",
-        }}))
+        say(stale or f"the gh wrapper is not in use ({reason}). gh posts are checked from the "
+                     "command text instead.")
+        return 0
+    if stale:
+        say(stale)
     return 0
 
 

@@ -855,6 +855,48 @@ def test_ways_around_the_wrapper():
             case(f"allowed: {name}: {read[:12]}", form.format(read), 0, wrapped())
 
 
+CARRIERS = ("{}", "bash -c '{}'", "bash -ec '{}'", "bash -euo pipefail -c '{}'", "timeout 9 bash -c '{}'",
+            "echo 1 | xargs sh -c '{}'", 'x="$({})"', "timeout 9 bash -c \"bash -ec '{}'\"", "watch '{}'")
+CHANGES = ("PATH=/usr/bin; {}", "PATH=/usr/bin {}", "export A=1 PATH=/usr/bin; {}", "unset PATH; {}",
+           "HOME=/x {}", "sudo {}", "env -i {}", "env -C /tmp -i {}", "env -u X -i {}",
+           "env --unset PATH {}", "env --unset=HOME {}", "command -p {}", "/usr/bin/{}",
+           "gh() {{ /usr/bin/true; }}; {}", "alias gh=/usr/bin/gh; {}", "hash -p /usr/bin/gh gh; {}",
+           "ssh host {}")
+
+
+def test_ways_around_in_every_carrier():
+    """What changes gh counts wherever it is written, inside a string or before it."""
+    for carrier in CARRIERS:
+        case(f"left to the wrapper: {carrier}", carrier.format(POST), 0, wrapped())
+        for change in CHANGES:
+            cmd = carrier.format(change.format(POST))
+            case(f"denied: {cmd!r}", cmd, 2, wrapped())
+    for shell in ("bash -o errexit -l -c", "bash --rcfile /x -i -c", "bash -eo pipefail -lc",
+                  "zsh -o login -c", "timeout 9 bash -o errexit -l -c"):
+        case(f"denied: {shell}", f"{shell} '{POST}'", 2, wrapped())
+    for cmd in (f"bash -o errexit -c '{POST}'", f"env -C /tmp -u X {POST}", f"env X=1 timeout 9 {POST}",
+                f"bash -c 'gh pr view 1 | grep -i x; {POST}'", f"bash -ec '{POST}; sudo true'",
+                "echo 'see /usr/bin/gh pr create'",
+                "grep -rn '/usr/bin/gh pr comment' docs", "sudo gh api -X GET search/issues -f q=x",
+                "sudo gh api --method=GET search/issues -f q=x"):
+        case(f"allowed: {cmd!r}", cmd, 0, wrapped())
+    case("denied: a method given twice", "sudo gh api -X GET -X POST repos/o/r/issues -f title=x", 2, wrapped())
+
+
+def test_ways_around_that_cannot_be_parsed():
+    """The quote comes first, so that nothing after it is read as a command."""
+    odd = "echo $'don\\'t'\n"
+    case("denied without the wrapper: not parsed", odd + POST, 2, gh_setup())
+    case("left to the wrapper: not parsed", odd + POST, 0, wrapped())
+    for change in CHANGES:
+        case(f"denied, not parsed: {change}", odd + change.format(POST), 2, wrapped())
+    case("allowed, not parsed: a read", odd + "/usr/bin/gh pr view 1", 0, wrapped())
+
+
+def test_wrapper_setting_must_be_a_boolean():
+    case("a clean post, gh_wrapper not true or false", "gh pr comment 1 -b clean", 2, wrapped(gh_wrapper="yes"))
+
+
 def test_wrapper_record_is_the_users():
     for cmd in ("echo /x/gh > ~/.local/share/ccguard/gh-wrapper/s-1",
                 "cp /tmp/a ~/.local/share/ccguard/gh-wrapper/s-1",

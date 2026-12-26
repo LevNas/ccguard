@@ -57,12 +57,19 @@ def in_force(session):
 
 
 def forget(session):
-    """Drop the record of a session that starts (again), and those of long ago."""
+    """Drop the record of a session that starts (again), and those of long ago. Raises
+    OSError when the session's own record stays."""
     path = _record(session)
+    if path and os.path.exists(path):
+        try:
+            os.remove(path)
+        except OSError:
+            with open(path, "w", encoding="utf-8"):  # an empty record does not count
+                pass
     old = time.time() - KEEP_DAYS * 86400
     try:
         for entry in list(os.scandir(RECORDS)):
-            if entry.path == path or entry.stat(follow_symlinks=False).st_mtime < old:
+            if entry.stat(follow_symlinks=False).st_mtime < old:
                 os.remove(entry.path)
-    except FileNotFoundError:
-        pass
+    except OSError:
+        pass  # only leftovers

@@ -91,15 +91,14 @@ def _config():
         raise Deny(f"{CONFIG} cannot be read ({e.__class__.__name__}). Fix or remove it.") from None
     if not isinstance(data, dict):
         raise Deny(f"{CONFIG} must hold a JSON object.")
+    if not isinstance(data.get("gh_wrapper", False), bool):
+        raise Deny(f"gh_wrapper in {CONFIG} must be true or false.")
     return data
 
 
 def gh_wrapper_enabled():
     """Whether the user asked for the gh wrapper (gh-wrapper/gh)."""
-    value = _config().get("gh_wrapper", False)
-    if not isinstance(value, bool):
-        raise Deny(f"gh_wrapper in {CONFIG} must be true or false.")
-    return value
+    return _config().get("gh_wrapper", False)
 
 
 def load_config():

@@ -350,6 +350,21 @@ def test_session_start(e):
               out.stdout.split() == [WRAPPER, os.path.join(e.bin, "cat")], out.stdout)
     _, again = start(e)
     check("a second start does not repeat the line", again == lines, again)
+    e.run("gh pr view 1")
+    records = os.path.join(e.data, "ccguard", "gh-wrapper")
+    os.chmod(records, 0o555)
+    start(e)
+    check("a record that cannot be removed no longer counts", not record(e), record(e))
+    os.chmod(os.path.join(records, "s-1"), 0o644)
+    e.run("gh pr view 1", CLAUDE_CODE_SESSION_ID="")
+    with open(os.path.join(records, "s-1"), "w") as f:
+        f.write(WRAPPER)
+    os.chmod(os.path.join(records, "s-1"), 0o444)
+    os.remove(os.path.join(e.base, "envfile"))
+    proc, lines = start(e)
+    check("a record that cannot be changed: said, and the wrapper is still put on PATH",
+          "record" in proc.stdout and lines.count("\n") == 1, (proc.stdout, lines))
+    os.chmod(records, 0o755)
     proc, _ = start(e, CLAUDE_ENV_FILE="")
     check("no env file: says that the wrapper is not in use", "not in use" in proc.stdout, proc.stdout)
     for value in ("yes", 1, None):
