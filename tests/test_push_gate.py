@@ -779,7 +779,9 @@ PLAIN = ("{}", "X=1 {}", "env X=1 {}", "command {}", "time {}", "timeout 9 {}", 
          "env X=1 timeout 9 {}", "bash -c '{}'", "bash -ec '{}'", "bash -euo pipefail -c '{}'",
          "bash --norc -c '{}'", "zsh -fc '{}'", "timeout 9 bash -c '{}'", "echo 1 | xargs sh -c '{}'",
          "timeout 9 bash -c \"bash -ec '{}'\"", 'x="$({})"', 'echo "$({})"', "for i in 1 2; do {}; done",
-         "cd . && {}", "bash -c 'cd . && {}'")
+         "cd . && {}", "bash -c 'cd . && {}'", "zsh -f -c '{}'", "zsh -f -ec '{}'",
+         "set -euo pipefail; export A=1; test -n x && [ -n x ] && {}", "sh ./no-such.sh; {}",
+         "/bin/true; ./no-such.sh; {}", "case a in a) {};; esac")
 # Ways that change what gh is, or may.
 AROUND = ("PATH=/usr/bin; {}", "PATH=/usr/bin {}", "env PATH=/usr/bin {}", "PATH+=:/x; {}",
           "export A=1 PATH=/usr/bin; {}", "unset PATH; {}", "typeset -x PATH=/usr/bin\n{}",
@@ -792,8 +794,12 @@ AROUND = ("PATH=/usr/bin; {}", "PATH=/usr/bin {}", "env PATH=/usr/bin {}", "PATH
           ". ./env.sh; {}", "source env.sh && {}", "X=1 . ./env.sh; {}", "sudo {}", "ssh host {}",
           "firejail {}", "flatpak-spawn --host {}", "setpriv --reset-env {}", "nix shell nixpkgs#gh -c {}",
           "mise exec -- {}", "direnv exec . {}", "docker run --rm image {}", "systemd-run --user {}",
-          "tmux new-window {}", "unknown-command {}")
-SHELLS_AROUND = ("bash -lc '{}'", "bash -l -c '{}'", "zsh -i -c '{}'", "bash --login -c '{}'",
+          "tmux new-window {}", "unknown-command {}",
+          "if . ./env.sh; then {}; fi", "while . ./env.sh; do {}; done", "\\. ./env.sh; {}",
+          "conda activate x && {}", "nvm use 20; {}", "a-function-perhaps; {}",
+          "for i in 1 2; do {}; conda activate x; done", "export $(cat .env); {}",
+          "export \"$(cat .env)\"; {}", "noglob . ./env.sh; {}", "trap true EXIT; {}")
+SHELLS_AROUND = ("zsh -c '{}'", "zsh -ec '{}'", "bash -lc '{}'", "bash -l -c '{}'", "zsh -i -c '{}'", "bash --login -c '{}'",
                  "bash -o errexit -l -c '{}'", "bash --rcfile /x -i -c '{}'", "bash --rcfile=/x -ic '{}'",
                  "bash -eo pipefail -lc '{}'", "zsh -o login -c '{}'",
                  "BASH_ENV=/x bash -c '{}'", "ZDOTDIR=/x zsh -c '{}'", "nix-shell -p gh --run '{}'",
@@ -838,6 +844,14 @@ def test_wrapper_only_where_it_is_surely_used():
     case("denied: a post printed into a shell", f"echo 'PATH=/x {UNREAD}' | sh", 2, wrapped())
     case("denied: a post as an argument of a shell", f"xargs sh -c 'sh -c \"$1\"' _ '{UNREAD}'", 2, wrapped())
     case("denied: not parsed", "echo $'don\\'t'\n" + POST, 2, wrapped())
+
+
+def test_wrapper_text_that_only_looks_like_a_substitution():
+    """A substitution of this shell is checked by itself; the same text in single quotes is not one."""
+    for cmd in ("""echo "$(gh pr comment 1 -b hi)"; python3 'x=$(gh pr comment 1 -b hi)'""",
+                """python3 "$(gh pr comment 1 -b hi)" 'x=$(gh pr comment 1 -b hi)'""",
+                "echo `gh pr comment 1 -b hi`; python3 'x=`gh pr comment 1 -b hi`'"):
+        case(f"denied: {cmd!r}", cmd, 2, wrapped())
 
 
 def test_wrapper_sees_is_restored():

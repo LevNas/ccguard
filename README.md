@@ -109,8 +109,9 @@ substitutions then work, because there is nothing left to guess.
   cannot read is left to the wrapper when `gh` is a plain command, or runs inside `xargs`,
   `timeout`, `nice`, `bash -c` or a substitution. Any other way to run it (`sudo`, `nix`,
   `ssh`, a login shell, a command ccguard does not know) is judged as without the wrapper, and
-  so is every `gh` in a call that mentions `PATH`, `HOME`, `source`, `alias` or the like. A post
-  by the path of `gh` is denied.
+  so is every `gh` in a call that mentions `PATH` or `HOME`, or runs anything not known to leave
+  the shell as it is: `source`, `alias`, `conda activate`, a function of your own. A post by the
+  path of `gh` is denied.
 - **A denial comes in the middle of a call.** Commands before the post have already run; the
   message says so.
 - **Not seen**: a program that posts without `gh` (`curl`), and a script that calls `gh` by its
