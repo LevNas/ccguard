@@ -22,7 +22,8 @@ All notable changes to this project will be documented in this file.
 - **push-gate: comments were read as part of the command.** The apostrophes of two comments
   made a pair of quotes that hid the commands between them, such as a push with
   `--no-verify`. The other way round, `gh pr view` after `# don't` was denied. Comments are
-  now left out before the command is parsed.
+  now left out before the command is parsed. A `#` that may not start one, as in
+  `${x:-a # }`, stays, so that what follows it is still checked.
 
 ### Changed
 - **push-gate: a denial for text that cannot be read says what to do**: write the file in an
@@ -30,12 +31,15 @@ All notable changes to this project will be documented in this file.
   says why: the file is read before the command runs, or the path holds a variable.
 
 ### Verified
-- 649 git and gh commands from past sessions run through 0.3.1 and this version, as text:
+- 661 git and gh commands from past sessions run through 0.3.1 and this version, as text:
   one verdict differs, the command that showed the first bug (now denied).
-- 6,000 commands joined at random from 45 clean and 21 bad pieces. The 3,000 with a bad
-  piece are all denied. Of the 3,000 with clean pieces only, 263 are newly allowed, each
-  denied before because of a comment, and 25 are newly denied, each a post in quotes or
-  backticks after a `cd`, of a relative file that is not in the directory it names.
+- 6,000 commands joined at random from 48 clean and 24 bad pieces. Of the 3,000 with a bad
+  piece, none is newly allowed; 4 still are, as before (#7). Of the 3,000 with clean pieces
+  only, 230 are newly allowed, each denied before because of a comment, and 29 are newly
+  denied, each a post in quotes or backticks after a `cd`, of a relative file that is not in
+  the directory it names.
+- 62 forms with a `#`, each followed by a command on the same line, run in bash and zsh:
+  the gate leaves out that command only where neither shell runs it.
 
 ### Known
 - The text a post takes from an unquoted heredoc (`<<EOF`) or a shell variable (`-b "$X"`)

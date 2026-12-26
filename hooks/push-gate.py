@@ -148,10 +148,20 @@ def paren_in_word(text, i):
     return i > 0 and text[i - 1] in "$<>="
 
 
+def paren_at_command(text, i):
+    """Whether the parenthesis at i is where a command starts: a subshell, not a pattern."""
+    before = text[max(0, i - 200):i]
+    last = before.rstrip()
+    if last.endswith((";;", ";&", ";|")):  # the next pattern of a case
+        return False
+    return not last or last[-1] in ";&|(" or "\n" in before[len(last):]
+
+
 def closing_paren(text, i):
     """Index of the `)` that closes a parenthesis opened just before i; the end of the
     text when there is none. Parentheses in quotes and comments do not count."""
     quote, word, n = None, False, len(text)  # word: a `#` here would be part of a word
+    braces = 0  # how many `${` are open; a `#` in one starts no comment
     while i < n:
         c, start = text[i], i
         if quote == "'":
@@ -170,7 +180,11 @@ def closing_paren(text, i):
             i = closing_paren(text, i + 1)
         elif c == ")":
             return i
-        elif c == "#" and not word:
+        elif c == "$" and text.startswith("{", i + 1):
+            braces += 1
+        elif c == "}" and braces:
+            braces -= 1
+        elif c == "#" and not word and not braces:
             i = comment_end(text, i) - 1
         word = c not in BLANK or (c == "(" and paren_in_word(text, start))
         i += 1
@@ -181,9 +195,11 @@ def substitutions(text, heredoc=False):
     """(position, body) of each command substitution that segments() leaves inside a
     word: `$(...)` in double quotes, and backticks. An unquoted `$(...)` is split at its
     parentheses there, so only what is nested in it is returned. Also the text with its
-    comments blanked. `heredoc`: the text is a heredoc body, where quotes mean nothing."""
+    comments blanked, except where the `#` may not start one: a blanked command is not
+    checked. `heredoc`: the text is a heredoc body, where quotes mean nothing."""
     out, i, quote, n = [], 0, '"' if heredoc else None, len(text)
-    word, parens, plain = False, [], text  # word: as in closing_paren
+    word, braces, parens, plain = False, 0, [], text  # word, braces: as in closing_paren
+    subshell_end = -1
     while i < n:
         c = text[i]
         if quote == "'":
@@ -208,12 +224,21 @@ def substitutions(text, heredoc=False):
         elif c in "'\"":
             quote = c
         elif c == "(":
-            parens.append(paren_in_word(text, i))
-        elif c == "#" and not word:
+            parens.append(i)
+        elif c == "$" and text.startswith("{", i + 1):
+            braces += 1
+        elif c == "}" and braces:
+            braces -= 1
+        elif c == "#" and not word and not braces:
             end = comment_end(text, i)
-            plain = plain[:i] + " " * (end - i) + plain[end:]
+            if not parens and (i == 0 or text[i - 1] in " \t\n;&|" or subshell_end == i - 1):
+                plain = plain[:i] + " " * (end - i) + plain[end:]
             i = end - 1
-        word = c not in BLANK or (c == ")" and bool(parens) and parens.pop())
+        word = c not in BLANK
+        if c == ")" and parens:
+            opened = parens.pop()
+            word = paren_in_word(text, opened)
+            subshell_end = i if paren_at_command(text, opened) else -1
         i += 1
     return out, plain
 

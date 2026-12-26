@@ -625,6 +625,25 @@ def test_comment_only_at_a_word_start():
          "x=\"$( (true)# 1) don't\n)\"; git push origin feat", 0)
 
 
+
+def test_hash_that_is_not_a_comment():
+    """What follows on the line runs in bash, zsh or both, so it must stay in sight."""
+    for text in ("echo ${x:-a # }", "echo ${x/ #/}", "echo ${x:-${y:- # } # }", "(( 2 #1 ))",
+                 "[[ a == (#i)A ]]", "echo $(case a in a) echo b;; esac)#", "echo ${(j: # :)x}",
+                 "[[ a == (a)# ]]", "echo (a)#", "case a in b);; (a)#) ;; esac",
+                 "case a in b);;\n(a)#) ;; esac"):
+        for cmd in ("git push --no-verify origin feat", "git config core.hooksPath /x",
+                    "gh pr comment 1 -b secret-handle"):
+            case(f"denied: {text}; {cmd}", f"{text}; {cmd}", 2, gh_setup())
+    case("denied: after a comment with an apostrophe",
+         "# don't\necho ${x:-a # }; git push --no-verify origin feat", 2)
+    case("allowed: `${x:-a # }` in $(...), then a push",
+         'x="$(echo ${x:-a # })"; git push origin feat', 0)
+    for start in ("(true)", "true && (true)", "( (true) )", "echo a\n(true)"):
+        case(f"allowed: comment right after {start}",
+             f"{start}# it's fine\n# don't page\ngit push origin feat", 0)
+
+
 def test_redirection_right_after_an_operator():
     push = "git push --no-verify origin feat"
     for cmd in (f"echo $(</dev/null {push})", f"echo $(>/dev/null {push})",
