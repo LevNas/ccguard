@@ -7,13 +7,16 @@ All notable changes to this project will be documented in this file.
 ### Fixed
 - **push-gate: a heredoc anywhere in the command made stdin count as checked.**
   `python3 - <<'EOF' ... EOF` followed by `... | gh api ... --input -` went through, though
-  the piped text had not been read. Stdin now counts as read only for the command the
-  heredoc is attached to, or one that a plain `cat <<EOF |` feeds. The bodies of all
-  heredocs are still checked for every post, since one may rewrite a file the post reads.
+  the piped text had not been read. Stdin now counts as read only when the last redirection
+  of the post's own stdin is a heredoc or a file, or when a plain `cat <<EOF |` feeds it.
+  A heredoc or file on another descriptor (`3<<EOF`), or one followed by `<<<` or `<&3`,
+  does not count. The bodies of all heredocs are still checked for every post, since one
+  may rewrite a file the post reads.
 - **push-gate: commands inside `"$(...)"` and backticks were not checked.** An assignment
   such as `x="$(gh pr comment ...)"` is one word, so the post in it was not seen; neither
   was a push with `--no-verify` in the same place, which skips the pre-push gate. What a
-  substitution runs is now checked like the command itself.
+  substitution runs is now checked like the command itself, in the directory it runs in.
+  That includes the substitutions in the body of an unquoted heredoc (`<<EOF`).
 
 ### Changed
 - **push-gate: a denial for text that cannot be read says what to do**: write the file in an
@@ -21,15 +24,17 @@ All notable changes to this project will be documented in this file.
   says why: the file is read before the command runs, or the path holds a variable.
 
 ### Verified
-- 595 git and gh commands from past sessions run through 0.3.1 and this version, as text:
-  one verdict differs, the command that showed the first bug (now denied). Nothing is
-  newly allowed.
+- 616 git and gh commands from past sessions run through 0.3.1 and this version, as text:
+  one verdict differs, the command that showed the first bug (now denied).
+- 6,000 commands joined at random from 29 clean and 12 bad pieces: nothing is newly
+  allowed. Of the 3,000 with clean pieces only, 60 are newly denied, each a post in quotes
+  or backticks after a `cd`, of a relative file that is not in the directory it names.
 
 ### Known
-- An unquoted heredoc (`<<EOF`) and a value in a shell variable (`-b "$X"`) are checked as
-  written, not as the shell expands them (#7).
-- A substitution in quotes or backticks is checked in the directory the command ends in, so
-  a `cd` after it can make a relative path unreadable or name another origin.
+- The text a post takes from an unquoted heredoc (`<<EOF`) or a shell variable (`-b "$X"`)
+  is checked as written, not as the shell expands it (#7).
+- A `cd` in a subshell (`(cd x && ...)`) is taken to last for the rest of the command, as
+  before.
 
 ## [0.3.1] - 2026-10-20
 

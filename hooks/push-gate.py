@@ -55,6 +55,7 @@ import os
 import re
 import shlex
 import sys
+from collections import namedtuple
 
 sys.path.insert(0, os.path.join(os.path.dirname(os.path.abspath(__file__)), "lib"))
 
@@ -72,7 +73,7 @@ PREFIXES = {"!", "{", "}", "if", "then", "else", "elif", "do", "while", "until",
 SHELLS = {"bash", "sh", "zsh", "dash", "ksh"}
 SWITCH_USER = {"sudo", "doas", "su", "runuser", "pkexec"}
 HEREDOC = re.compile(r"(?<!<)<<(-?)[ \t]*(['\"]?)([A-Za-z_][A-Za-z0-9_]*)\2")
-HEREDOC_READ = "CCGUARD_HEREDOC"  # replaces the delimiter of a heredoc whose body was read
+HEREDOC_READ = re.compile(r"CCGUARD_HEREDOC(\d+)")  # stands for a heredoc whose body was read
 HEREDOC_CAT = re.compile(r"\$\(\s*cat\s+<<-?\s*['\"]?\w+['\"]?\s*\)\s*", re.S)
 
 GIT = re.compile(r"\bgit\b")
@@ -106,33 +107,43 @@ WRITES = re.compile(r">|\b(tee|rm|rmdir|mkdir|chmod|chown|mv|cp|ln|link|truncate
 
 # ------------------------------------------------------------------ parsing
 
-def split_heredocs(command):
-    """The command without heredoc bodies, and the bodies. A heredoc whose body was
-    taken out keeps its operator as `<<CCGUARD_HEREDOC`."""
+def split_heredocs(command, first=0):
+    """The command without heredoc bodies, and a (body, expands) for each; `expands`: the
+    delimiter is not quoted, so the shell runs the substitutions in the body. The operator
+    of heredoc n becomes `<<CCGUARD_HEREDOCn`, counted from `first`."""
     lines = command.split("\n")
-    kept, bodies = [], []
+    kept, found = [], []
     i = 0
     while i < len(lines):
         line = lines[i]
         kept.append(line)
         i += 1
         for m in HEREDOC.finditer(line):
-            dash, delim = m.group(1), m.group(3)
+            dash, quote, delim = m.groups()
             j, body = i, []
             while j < len(lines) and (lines[j].lstrip("\t") if dash else lines[j]) != delim:
                 body.append(lines[j])
                 j += 1
             if j >= len(lines):  # no terminator: keep the rest as commands
                 break
-            kept[-1] = kept[-1].replace(m.group(0), f"<<{HEREDOC_READ}", 1)
-            bodies.append("\n".join(body))
+            mark = f"<<CCGUARD_HEREDOC{first + len(found)}"
+            kept[-1] = kept[-1].replace(m.group(0), mark, 1)
+            found.append(("\n".join(body), not quote))
             i = j + 1
-    return "\n".join(kept), bodies
+    return "\n".join(kept), found
+
+
+def comment_end(text, i):
+    """End of the comment when a `#` at i starts one (at a word start), else i."""
+    if text[i] != "#" or (i and text[i - 1] not in " \t\n;&|()"):
+        return i
+    end = text.find("\n", i)
+    return len(text) if end < 0 else end
 
 
 def closing_paren(text, i):
     """Index of the `)` that closes a parenthesis opened just before i; the end of the
-    text when there is none. Quoted parentheses do not count."""
+    text when there is none. Parentheses in quotes and comments do not count."""
     quote, n = None, len(text)
     while i < n:
         c = text[i]
@@ -150,73 +161,90 @@ def closing_paren(text, i):
             i = closing_paren(text, i + 1)
         elif c == ")":
             return i
+        elif c == "#":
+            i = max(i, comment_end(text, i) - 1)
         i += 1
     return n
 
 
-def substitutions(text):
-    """Bodies of the command substitutions the shell would expand (not in single quotes)."""
-    out, i, quote, n = [], 0, None, len(text)
+def substitutions(text, heredoc=False):
+    """(position, body) of each command substitution that segments() leaves inside a
+    word: `$(...)` in double quotes, and backticks. An unquoted `$(...)` is split at its
+    parentheses there, so only what is nested in it is returned. `heredoc`: the text is a
+    heredoc body, where quotes mean nothing."""
+    out, i, quote, n = [], 0, '"' if heredoc else None, len(text)
     while i < n:
         c = text[i]
         if quote == "'":
             if c == "'":
                 quote = None
         elif c == "\\":
-            i += 2
-            continue
-        elif quote == '"' and c == '"':
-            quote = None
-        elif quote is None and c in "'\"":
-            quote = c
+            i += 1
         elif c == "`":
             j = text.find("`", i + 1)
             j = n if j < 0 else j
-            out.append(text[i + 1:j])
-            i = j + 1
-            continue
-        elif c == "$" and text.startswith("(", i + 1):
-            j = closing_paren(text, i + 2)
-            out.append(text[i + 2:j])
-            i = j + 1
-            continue
+            out.append((i, text[i + 1:j]))
+            i = j
+        elif quote == '"':
+            if c == "$" and text.startswith("(", i + 1):
+                j = closing_paren(text, i + 2)
+                out.append((i, text[i + 2:j]))
+                i = j
+            elif c == '"' and not heredoc:
+                quote = None
+        elif c in "'\"":
+            quote = c
+        elif c == "#":
+            i = max(i, comment_end(text, i) - 1)
         i += 1
     return out
 
 
+# words: the command, redirections removed. inputs: files it reads by `<`. stdin: what the
+# last redirection of its stdin names: "file", "heredoc" (one whose body was read), "other"
+# or None. piped: it follows a `|`. end: the position in the text where it ends.
+Segment = namedtuple("Segment", "words inputs stdin piped end")
+
+
 def segments(command):
-    """Yield (words, input files, heredoc, piped) per simple command; redirections
-    removed. `heredoc`: stdin is a heredoc whose body was read. `piped`: stdin is the
-    output of the command before it."""
-    lexer = shlex.shlex(command.replace("\\\n", ""), posix=True, punctuation_chars=PUNCT)
+    """Yield a Segment per simple command. No line continuations in `command`."""
+    lexer = shlex.shlex(command, posix=True, punctuation_chars=PUNCT)
     lexer.whitespace_split = True
     lexer.whitespace = " \t\r"
     lexer.commenters = ""  # `#` starts a comment only at a word start; never hide text
-    words, inputs, heredoc, piped, target = [], [], False, False, None
-    for tok in lexer:
+    words, inputs, stdin, piped, target, fd0 = [], [], None, False, None, False
+    while True:
+        # Where the token before ended: one past its last character when an operator
+        # follows at once, else past the blank after it.
+        pos = lexer.instream.tell()
+        tok = lexer.get_token()
+        if tok is None:
+            break
         if target is not None:
-            if target == "<":
+            if target in ("<", "<>"):
                 inputs.append(tok)
-            elif target == "<<" and tok == HEREDOC_READ:
-                heredoc = True
+            if fd0:
+                stdin = ("file" if target in ("<", "<>") else
+                         "heredoc" if target == "<<" and HEREDOC_READ.fullmatch(tok) else "other")
             target = None
             continue
         if tok and all(c in PUNCT for c in tok):
             if "<" in tok or ">" in tok:
-                if words and words[-1].isdigit():
-                    words.pop()  # the fd of 2>&1
+                fd = None
+                if words and words[-1].isdigit() and command[pos - 1] in "<>":
+                    fd = words.pop()  # the fd of 2>&1
                 if not tok.endswith("("):
-                    target = "<" if tok in ("<", "<>") else "<<" if tok == "<<" else ">"
+                    target, fd0 = tok, tok[0] == "<" and fd in (None, "0")
                 continue
             if words:
-                yield words, inputs, heredoc, piped
+                yield Segment(words, inputs, stdin, piped, pos)
                 piped = tok.strip() in ("|", "|&")
-            words, inputs, heredoc = [], [], False
+            words, inputs, stdin = [], [], None
             continue
         if tok:
             words.append(tok)
     if words:
-        yield words, inputs, heredoc, piped
+        yield Segment(words, inputs, stdin, piped, len(command) + 1)
 
 
 def name_of(word):
@@ -410,7 +438,7 @@ def gh_subcommand(args):
 
 def check_gh(cwd, args, inputs, bodies, stdin_read, assigns, substituted):
     """`bodies`: every heredoc of the command, all checked, since one may rewrite a file
-    this post reads. `stdin_read`: stdin is one of them."""
+    this post reads. `stdin_read`: stdin is one of them, or one of the files `inputs`."""
     sub = gh_subcommand(args)
     if not sub:
         return
@@ -475,7 +503,7 @@ def check_gh(cwd, args, inputs, bodies, stdin_read, assigns, substituted):
     texts += [("heredoc", b) for b in bodies]
     for path in files:
         if path == "-":
-            if not stdin_read and not inputs:
+            if not stdin_read:
                 raise Deny(f"`gh {group}` would read its text from stdin, which cannot be "
                            "checked before it is posted. " + HOW_TO_POST)
             continue
@@ -571,17 +599,43 @@ def restore_hooks():
     return []
 
 
+def pushes_or_posts(command):
+    return ((GIT.search(command) and re.search(r"\bpush\b", command))
+            or GH_WRAPPED.search(" " + command))
+
+
+def check_substitution(body, cwd, depth, bodies):
+    try:
+        return check(body, cwd, depth + 1, bodies)
+    except ValueError:  # the parser does not know comments: `# don't` is an open quote
+        if pushes_or_posts(body):
+            raise
+        return []
+
+
 def check(command, cwd, depth=0, outer=()):
     """Return the directories a push in `command` runs from; raise Deny. `outer`: the
     heredoc bodies of the command this one is a part of."""
     check_raw(command)
-    stripped, bodies = split_heredocs(command)
-    bodies = [*outer, *bodies]
-    substituted = substitutions(stripped)
+    stripped, found = split_heredocs(command, len(outer))
+    stripped = stripped.replace("\\\n", "")
+    bodies = [*outer, *(body for body, _ in found)]
+    quoted = substitutions(stripped)
+    # A substitution runs where the command it is part of runs; one in a heredoc body,
+    # where the command that reads the heredoc does.
+    waiting = list(quoted)
+    for m in HEREDOC_READ.finditer(stripped):
+        n = int(m.group(1)) - len(outer)
+        if 0 <= n < len(found) and found[n][1]:
+            waiting += [(m.start(), body) for _, body in substitutions(found[n][0], heredoc=True)]
+    waiting.sort(key=lambda w: w[0])
+    substituted = [body for _, body in quoted]
     pushes, here, cat_heredoc = [], cwd, False
-    for words, inputs, heredoc, piped in segments(stripped):
-        stdin_read = heredoc or (piped and cat_heredoc)
-        cat_heredoc = heredoc and words == ["cat"]  # passes its heredoc on unchanged
+    for words, inputs, stdin, piped, end in segments(stripped):
+        while waiting and waiting[0][0] < end:
+            pushes += check_substitution(waiting.pop(0)[1], here, depth, bodies)
+        stdin_read = stdin in ("file", "heredoc") or (stdin is None and piped and cat_heredoc)
+        cat_heredoc = stdin == "heredoc" and words == ["cat"]  # passes its heredoc on unchanged
         assigns, cmd = command_words(words)
         if not cmd:
             continue
@@ -617,10 +671,8 @@ def check(command, cwd, depth=0, outer=()):
                 if (n == "gh" and gh_subcommand(cmd[k + 1:])) or GH_WRAPPED.search(cmd[k]):
                     raise Deny(f"A `gh` post runs inside `{cmd[0]}`, where the gate cannot check "
                                "it. Run it as a plain command of its own.")
-    # In double quotes or backticks a substitution is part of one word above. It is checked
-    # in the directory the command ends in.
-    for body in substituted:
-        pushes += check(body, here, depth + 1, bodies)
+    for _, body in waiting:  # after the last command, such as `> "$(...)"` alone
+        pushes += check_substitution(body, here, depth, bodies)
     if pushes and CONFIG_ENV.search(command):  # e.g. `export HOME=/tmp; git push`
         raise Deny("This push overrides HOME or git's config environment, which can take the "
                    "pre-push gate out. Push without the override.")
@@ -665,7 +717,7 @@ def main():
         print(f"BLOCKED (ccguard push-gate): {denial}", file=sys.stderr)
         return 2
     except Exception as e:  # noqa: BLE001
-        if (GIT.search(command) and re.search(r"\bpush\b", command)) or GH_WRAPPED.search(" " + command):
+        if pushes_or_posts(command):
             reason = ("cannot be parsed (unbalanced quotes?)" if isinstance(e, ValueError)
                       else f"made the gate fail ({e.__class__.__name__})")
             print(f"BLOCKED (ccguard push-gate): this command {reason}. Run the push or post "
