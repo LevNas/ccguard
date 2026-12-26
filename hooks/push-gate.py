@@ -67,6 +67,9 @@ MAX_FILE = 20 << 20
 MAX_DEPTH = 3
 
 PUNCT = ";&|<>()\n"
+OPERATOR = re.compile(r"&>>?|<<<|<<|<&|<>|<\(|<|>>|>&|>\||>\(|>|[;&|()\n]")
+ANSI_QUOTE = re.compile(r"\$'(?:[^'\\]|\\.)*'", re.S)  # in $'...', \' does not end it
+BLANK = " \t\n;&|()<>"  # after one of these, unquoted, a new word starts
 ASSIGN = re.compile(r"([A-Za-z_][A-Za-z0-9_]*)=(.*)", re.S)
 PREFIXES = {"!", "{", "}", "if", "then", "else", "elif", "do", "while", "until",
             "time", "command", "builtin", "nohup", "exec"}
@@ -134,23 +137,29 @@ def split_heredocs(command, first=0):
 
 
 def comment_end(text, i):
-    """End of the comment when a `#` at i starts one (at a word start), else i."""
-    if text[i] != "#" or (i and text[i - 1] not in " \t\n;&|()"):
-        return i
+    """End of the comment that starts at i."""
     end = text.find("\n", i)
     return len(text) if end < 0 else end
+
+
+def paren_in_word(text, i):
+    """Whether the parenthesis at i is part of a word that goes on after its `)`:
+    `$(...)`, `<(...)`, `>(...)` or `a=(...)`, not a subshell."""
+    return i > 0 and text[i - 1] in "$<>="
 
 
 def closing_paren(text, i):
     """Index of the `)` that closes a parenthesis opened just before i; the end of the
     text when there is none. Parentheses in quotes and comments do not count."""
-    quote, n = None, len(text)
+    quote, word, n = None, False, len(text)  # word: a `#` here would be part of a word
     while i < n:
-        c = text[i]
+        c, start = text[i], i
         if quote == "'":
             quote = None if c == "'" else quote
         elif c == "\\":
             i += 1
+        elif not quote and ANSI_QUOTE.match(text, i):
+            i = ANSI_QUOTE.match(text, i).end() - 1
         elif c == "$" and text.startswith("(", i + 1):
             i = closing_paren(text, i + 2)
         elif quote == '"':
@@ -161,8 +170,9 @@ def closing_paren(text, i):
             i = closing_paren(text, i + 1)
         elif c == ")":
             return i
-        elif c == "#":
-            i = max(i, comment_end(text, i) - 1)
+        elif c == "#" and not word:
+            i = comment_end(text, i) - 1
+        word = c not in BLANK or (c == "(" and paren_in_word(text, start))
         i += 1
     return n
 
@@ -170,9 +180,10 @@ def closing_paren(text, i):
 def substitutions(text, heredoc=False):
     """(position, body) of each command substitution that segments() leaves inside a
     word: `$(...)` in double quotes, and backticks. An unquoted `$(...)` is split at its
-    parentheses there, so only what is nested in it is returned. `heredoc`: the text is a
-    heredoc body, where quotes mean nothing."""
+    parentheses there, so only what is nested in it is returned. Also the text with its
+    comments blanked. `heredoc`: the text is a heredoc body, where quotes mean nothing."""
     out, i, quote, n = [], 0, '"' if heredoc else None, len(text)
+    word, parens, plain = False, [], text  # word: as in closing_paren
     while i < n:
         c = text[i]
         if quote == "'":
@@ -180,6 +191,8 @@ def substitutions(text, heredoc=False):
                 quote = None
         elif c == "\\":
             i += 1
+        elif not quote and ANSI_QUOTE.match(text, i):
+            i = ANSI_QUOTE.match(text, i).end() - 1
         elif c == "`":
             j = text.find("`", i + 1)
             j = n if j < 0 else j
@@ -194,10 +207,15 @@ def substitutions(text, heredoc=False):
                 quote = None
         elif c in "'\"":
             quote = c
-        elif c == "#":
-            i = max(i, comment_end(text, i) - 1)
+        elif c == "(":
+            parens.append(paren_in_word(text, i))
+        elif c == "#" and not word:
+            end = comment_end(text, i)
+            plain = plain[:i] + " " * (end - i) + plain[end:]
+            i = end - 1
+        word = c not in BLANK or (c == ")" and bool(parens) and parens.pop())
         i += 1
-    return out
+    return out, plain
 
 
 # words: the command, redirections removed. inputs: files it reads by `<`. stdin: what the
@@ -207,11 +225,12 @@ Segment = namedtuple("Segment", "words inputs stdin piped end")
 
 
 def segments(command):
-    """Yield a Segment per simple command. No line continuations in `command`."""
+    """Yield a Segment per simple command. No line continuations or comments in `command`:
+    an apostrophe in a comment would be read as a quote."""
     lexer = shlex.shlex(command, posix=True, punctuation_chars=PUNCT)
     lexer.whitespace_split = True
     lexer.whitespace = " \t\r"
-    lexer.commenters = ""  # `#` starts a comment only at a word start; never hide text
+    lexer.commenters = ""  # shlex would start one at any `#`; substitutions() blanks them
     words, inputs, stdin, piped, target, fd0 = [], [], None, False, None, False
     while True:
         # Where the token before ended: one past its last character when an operator
@@ -229,17 +248,19 @@ def segments(command):
             target = None
             continue
         if tok and all(c in PUNCT for c in tok):
-            if "<" in tok or ">" in tok:
-                fd = None
-                if words and words[-1].isdigit() and command[pos - 1] in "<>":
-                    fd = words.pop()  # the fd of 2>&1
-                if not tok.endswith("("):
-                    target, fd0 = tok, tok[0] == "<" and fd in (None, "0")
-                continue
-            if words:
-                yield Segment(words, inputs, stdin, piped, pos)
-                piped = tok.strip() in ("|", "|&")
-            words, inputs, stdin = [], [], None
+            fd = None
+            if words and words[-1].isdigit() and command[pos - 1] in "<>":
+                fd = words.pop()  # the fd of 2>&1
+            for op in OPERATOR.findall(tok):  # a run such as `;<` is one token
+                if op in ("<(", ">("):
+                    target = None
+                elif "<" in op or ">" in op:
+                    target, fd0 = op, op[0] == "<" and fd in (None, "0")
+                else:
+                    if words:
+                        yield Segment(words, inputs, stdin, piped, pos)
+                        piped = tok.strip() in ("|", "|&")
+                    words, inputs, stdin, target = [], [], None, None
             continue
         if tok:
             words.append(tok)
@@ -607,7 +628,7 @@ def pushes_or_posts(command):
 def check_substitution(body, cwd, depth, bodies):
     try:
         return check(body, cwd, depth + 1, bodies)
-    except ValueError:  # the parser does not know comments: `# don't` is an open quote
+    except ValueError:  # as in main(): what cannot be parsed is denied only for these
         if pushes_or_posts(body):
             raise
         return []
@@ -620,18 +641,18 @@ def check(command, cwd, depth=0, outer=()):
     stripped, found = split_heredocs(command, len(outer))
     stripped = stripped.replace("\\\n", "")
     bodies = [*outer, *(body for body, _ in found)]
-    quoted = substitutions(stripped)
+    quoted, plain = substitutions(stripped)
     # A substitution runs where the command it is part of runs; one in a heredoc body,
     # where the command that reads the heredoc does.
     waiting = list(quoted)
     for m in HEREDOC_READ.finditer(stripped):
         n = int(m.group(1)) - len(outer)
         if 0 <= n < len(found) and found[n][1]:
-            waiting += [(m.start(), body) for _, body in substitutions(found[n][0], heredoc=True)]
+            waiting += [(m.start(), b) for _, b in substitutions(found[n][0], heredoc=True)[0]]
     waiting.sort(key=lambda w: w[0])
     substituted = [body for _, body in quoted]
     pushes, here, cat_heredoc = [], cwd, False
-    for words, inputs, stdin, piped, end in segments(stripped):
+    for words, inputs, stdin, piped, end in segments(plain):
         while waiting and waiting[0][0] < end:
             pushes += check_substitution(waiting.pop(0)[1], here, depth, bodies)
         stdin_read = stdin in ("file", "heredoc") or (stdin is None and piped and cat_heredoc)

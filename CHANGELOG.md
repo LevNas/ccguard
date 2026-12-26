@@ -17,6 +17,12 @@ All notable changes to this project will be documented in this file.
   was a push with `--no-verify` in the same place, which skips the pre-push gate. What a
   substitution runs is now checked like the command itself, in the directory it runs in.
   That includes the substitutions in the body of an unquoted heredoc (`<<EOF`).
+- **push-gate: a command right after an operator and a redirection was not checked**, as in
+  `true;</dev/null git push --no-verify`: `;<` was read as one redirection.
+- **push-gate: comments were read as part of the command.** The apostrophes of two comments
+  made a pair of quotes that hid the commands between them, such as a push with
+  `--no-verify`. The other way round, `gh pr view` after `# don't` was denied. Comments are
+  now left out before the command is parsed.
 
 ### Changed
 - **push-gate: a denial for text that cannot be read says what to do**: write the file in an
@@ -24,15 +30,17 @@ All notable changes to this project will be documented in this file.
   says why: the file is read before the command runs, or the path holds a variable.
 
 ### Verified
-- 616 git and gh commands from past sessions run through 0.3.1 and this version, as text:
+- 649 git and gh commands from past sessions run through 0.3.1 and this version, as text:
   one verdict differs, the command that showed the first bug (now denied).
-- 6,000 commands joined at random from 29 clean and 12 bad pieces: nothing is newly
-  allowed. Of the 3,000 with clean pieces only, 60 are newly denied, each a post in quotes
-  or backticks after a `cd`, of a relative file that is not in the directory it names.
+- 6,000 commands joined at random from 45 clean and 21 bad pieces. The 3,000 with a bad
+  piece are all denied. Of the 3,000 with clean pieces only, 263 are newly allowed, each
+  denied before because of a comment, and 25 are newly denied, each a post in quotes or
+  backticks after a `cd`, of a relative file that is not in the directory it names.
 
 ### Known
 - The text a post takes from an unquoted heredoc (`<<EOF`) or a shell variable (`-b "$X"`)
-  is checked as written, not as the shell expands it (#7).
+  is checked as written, not as the shell expands it. #7 lists this and other forms that
+  are not checked yet.
 - A `cd` in a subshell (`(cd x && ...)`) is taken to last for the rest of the command, as
   before.
 
