@@ -30,17 +30,19 @@ variable|project|api`, and the files, redirected files and heredocs they
 read, against the content patterns of lib/ccguard_content.py. Text the
 shell would produce by command substitution (`$(...)` or backticks outside
 single quotes) and stdin from a pipe cannot be read first and are denied;
-`--body "$(cat <<'EOF' ... EOF)"` is read from the heredoc. A gh post
+`--body "$(cat <<'EOF' ... EOF)"` is read from the heredoc, and stdin from
+the post's own heredoc or a plain `cat <<EOF |` before it. A gh post
 wrapped in another command is denied. `gh release create` (a tag),
 `gh repo sync`, `gh alias set`, and `gh api` writes to refs, contents,
 merges and releases (REST, or GraphQL ref and merge mutations) are denied:
 they change a repository the way a push would. `gh pr merge` is left to the
 permission rules (ask).
 
-`bash -c`, `sh -c` and `eval` strings are checked like the command itself.
-The guard is for a cooperating agent: it stops mistakes and shortcuts, not
-a determined attempt to defeat it. Server-side branch protection and push
-protection remain the real guarantee for a public repository.
+`bash -c`, `sh -c` and `eval` strings, and what a command substitution runs,
+are checked like the command itself. The guard is for a cooperating
+agent: it stops mistakes and shortcuts, not a determined attempt to defeat
+it. Server-side branch protection and push protection remain the real
+guarantee for a public repository.
 
 Fails closed: for a command that pushes or posts, anything that cannot be
 checked is denied. Other commands are never touched.
@@ -53,6 +55,7 @@ import os
 import re
 import shlex
 import sys
+from collections import namedtuple
 
 sys.path.insert(0, os.path.join(os.path.dirname(os.path.abspath(__file__)), "lib"))
 
@@ -64,12 +67,16 @@ MAX_FILE = 20 << 20
 MAX_DEPTH = 3
 
 PUNCT = ";&|<>()\n"
+OPERATOR = re.compile(r"&>>?|<<<|<<|<&|<>|<\(|<|>>|>&|>\||>\(|>|[;&|()\n]")
+ANSI_QUOTE = re.compile(r"\$'(?:[^'\\]|\\.)*'", re.S)  # in $'...', \' does not end it
+BLANK = " \t\n;&|()<>"  # after one of these, unquoted, a new word starts
 ASSIGN = re.compile(r"([A-Za-z_][A-Za-z0-9_]*)=(.*)", re.S)
 PREFIXES = {"!", "{", "}", "if", "then", "else", "elif", "do", "while", "until",
             "time", "command", "builtin", "nohup", "exec"}
 SHELLS = {"bash", "sh", "zsh", "dash", "ksh"}
 SWITCH_USER = {"sudo", "doas", "su", "runuser", "pkexec"}
 HEREDOC = re.compile(r"(?<!<)<<(-?)[ \t]*(['\"]?)([A-Za-z_][A-Za-z0-9_]*)\2")
+HEREDOC_READ = re.compile(r"CCGUARD_HEREDOC(\d+)")  # stands for a heredoc whose body was read
 HEREDOC_CAT = re.compile(r"\$\(\s*cat\s+<<-?\s*['\"]?\w+['\"]?\s*\)\s*", re.S)
 
 GIT = re.compile(r"\bgit\b")
@@ -103,89 +110,187 @@ WRITES = re.compile(r">|\b(tee|rm|rmdir|mkdir|chmod|chown|mv|cp|ln|link|truncate
 
 # ------------------------------------------------------------------ parsing
 
-def split_heredocs(command):
-    """The command without heredoc bodies, and the bodies."""
+def split_heredocs(command, first=0):
+    """The command without heredoc bodies, and a (body, expands) for each; `expands`: the
+    delimiter is not quoted, so the shell runs the substitutions in the body. The operator
+    of heredoc n becomes `<<CCGUARD_HEREDOCn`, counted from `first`."""
     lines = command.split("\n")
-    kept, bodies = [], []
+    kept, found = [], []
     i = 0
     while i < len(lines):
         line = lines[i]
         kept.append(line)
         i += 1
         for m in HEREDOC.finditer(line):
-            dash, delim = m.group(1), m.group(3)
+            dash, quote, delim = m.groups()
             j, body = i, []
             while j < len(lines) and (lines[j].lstrip("\t") if dash else lines[j]) != delim:
                 body.append(lines[j])
                 j += 1
             if j >= len(lines):  # no terminator: keep the rest as commands
                 break
-            bodies.append("\n".join(body))
+            mark = f"<<CCGUARD_HEREDOC{first + len(found)}"
+            kept[-1] = kept[-1].replace(m.group(0), mark, 1)
+            found.append(("\n".join(body), not quote))
             i = j + 1
-    return "\n".join(kept), bodies
+    return "\n".join(kept), found
 
 
-def substitutions(text):
-    """Bodies of the command substitutions the shell would expand (not in single quotes)."""
-    out, i, quote, n = [], 0, None, len(text)
+def comment_end(text, i):
+    """End of the comment that starts at i."""
+    end = text.find("\n", i)
+    return len(text) if end < 0 else end
+
+
+def paren_in_word(text, i):
+    """Whether the parenthesis at i is part of a word that goes on after its `)`:
+    `$(...)`, `<(...)`, `>(...)` or `a=(...)`, not a subshell."""
+    return i > 0 and text[i - 1] in "$<>="
+
+
+def paren_at_command(text, i):
+    """Whether the parenthesis at i is where a command starts: a subshell, not a pattern."""
+    before = text[max(0, i - 200):i]
+    last = before.rstrip()
+    if last.endswith((";;", ";&", ";|")):  # the next pattern of a case
+        return False
+    return not last or last[-1] in ";&|(" or "\n" in before[len(last):]
+
+
+def closing_paren(text, i):
+    """Index of the `)` that closes a parenthesis opened just before i; the end of the
+    text when there is none. Parentheses in quotes and comments do not count."""
+    quote, word, n = None, False, len(text)  # word: a `#` here would be part of a word
+    braces = 0  # how many `${` are open; a `#` in one starts no comment
+    while i < n:
+        c, start = text[i], i
+        if quote == "'":
+            quote = None if c == "'" else quote
+        elif c == "\\":
+            i += 1
+        elif not quote and ANSI_QUOTE.match(text, i):
+            i = ANSI_QUOTE.match(text, i).end() - 1
+        elif c == "$" and text.startswith("(", i + 1):
+            i = closing_paren(text, i + 2)
+        elif quote == '"':
+            quote = None if c == '"' else quote
+        elif c in "'\"":
+            quote = c
+        elif c == "(":
+            i = closing_paren(text, i + 1)
+        elif c == ")":
+            return i
+        elif c == "$" and text.startswith("{", i + 1):
+            braces += 1
+        elif c == "}" and braces:
+            braces -= 1
+        elif c == "#" and not word and not braces:
+            i = comment_end(text, i) - 1
+        word = c not in BLANK or (c == "(" and paren_in_word(text, start))
+        i += 1
+    return n
+
+
+def substitutions(text, heredoc=False):
+    """(position, body) of each command substitution that segments() leaves inside a
+    word: `$(...)` in double quotes, and backticks. An unquoted `$(...)` is split at its
+    parentheses there, so only what is nested in it is returned. Also the text with its
+    comments blanked, except where the `#` may not start one: a blanked command is not
+    checked. `heredoc`: the text is a heredoc body, where quotes mean nothing."""
+    out, i, quote, n = [], 0, '"' if heredoc else None, len(text)
+    word, braces, parens, plain = False, 0, [], text  # word, braces: as in closing_paren
+    subshell_end = -1
     while i < n:
         c = text[i]
         if quote == "'":
             if c == "'":
                 quote = None
         elif c == "\\":
-            i += 2
-            continue
-        elif quote == '"' and c == '"':
-            quote = None
-        elif quote is None and c in "'\"":
-            quote = c
+            i += 1
+        elif not quote and ANSI_QUOTE.match(text, i):
+            i = ANSI_QUOTE.match(text, i).end() - 1
         elif c == "`":
             j = text.find("`", i + 1)
             j = n if j < 0 else j
-            out.append(text[i + 1:j])
-            i = j + 1
-            continue
-        elif c == "$" and text.startswith("(", i + 1):
-            depth, j = 1, i + 2
-            while j < n and depth:
-                depth += {"(": 1, ")": -1}.get(text[j], 0)
-                j += 1
-            out.append(text[i + 2:j - 1])
+            out.append((i, text[i + 1:j]))
             i = j
-            continue
+        elif quote == '"':
+            if c == "$" and text.startswith("(", i + 1):
+                j = closing_paren(text, i + 2)
+                out.append((i, text[i + 2:j]))
+                i = j
+            elif c == '"' and not heredoc:
+                quote = None
+        elif c in "'\"":
+            quote = c
+        elif c == "(":
+            parens.append(i)
+        elif c == "$" and text.startswith("{", i + 1):
+            braces += 1
+        elif c == "}" and braces:
+            braces -= 1
+        elif c == "#" and not word and not braces:
+            end = comment_end(text, i)
+            if not parens and (i == 0 or text[i - 1] in " \t\n;&|" or subshell_end == i - 1):
+                plain = plain[:i] + " " * (end - i) + plain[end:]
+            i = end - 1
+        word = c not in BLANK
+        if c == ")" and parens:
+            opened = parens.pop()
+            word = paren_in_word(text, opened)
+            subshell_end = i if paren_at_command(text, opened) else -1
         i += 1
-    return out
+    return out, plain
+
+
+# words: the command, redirections removed. inputs: files it reads by `<`. stdin: what the
+# last redirection of its stdin names: "file", "heredoc" (one whose body was read), "other"
+# or None. piped: it follows a `|`. end: the position in the text where it ends.
+Segment = namedtuple("Segment", "words inputs stdin piped end")
 
 
 def segments(command):
-    """Yield (words, input files) per simple command; redirections removed."""
-    lexer = shlex.shlex(command.replace("\\\n", ""), posix=True, punctuation_chars=PUNCT)
+    """Yield a Segment per simple command. No line continuations or comments in `command`:
+    an apostrophe in a comment would be read as a quote."""
+    lexer = shlex.shlex(command, posix=True, punctuation_chars=PUNCT)
     lexer.whitespace_split = True
     lexer.whitespace = " \t\r"
-    lexer.commenters = ""  # `#` starts a comment only at a word start; never hide text
-    words, inputs, target = [], [], None
-    for tok in lexer:
+    lexer.commenters = ""  # shlex would start one at any `#`; substitutions() blanks them
+    words, inputs, stdin, piped, target, fd0 = [], [], None, False, None, False
+    while True:
+        # Where the token before ended: one past its last character when an operator
+        # follows at once, else past the blank after it.
+        pos = lexer.instream.tell()
+        tok = lexer.get_token()
+        if tok is None:
+            break
         if target is not None:
-            if target == "<":
+            if target in ("<", "<>"):
                 inputs.append(tok)
+            if fd0:
+                stdin = ("file" if target in ("<", "<>") else
+                         "heredoc" if target == "<<" and HEREDOC_READ.fullmatch(tok) else "other")
             target = None
             continue
         if tok and all(c in PUNCT for c in tok):
-            if "<" in tok or ">" in tok:
-                if words and words[-1].isdigit():
-                    words.pop()  # the fd of 2>&1
-                if not tok.endswith("("):
-                    target = "<" if tok in ("<", "<>") else ">"
-                continue
-            if words:
-                yield words, inputs
-            words, inputs = [], []
+            fd = None
+            if words and words[-1].isdigit() and command[pos - 1] in "<>":
+                fd = words.pop()  # the fd of 2>&1
+            for op in OPERATOR.findall(tok):  # a run such as `;<` is one token
+                if op in ("<(", ">("):
+                    target = None
+                elif "<" in op or ">" in op:
+                    target, fd0 = op, op[0] == "<" and fd in (None, "0")
+                else:
+                    if words:
+                        yield Segment(words, inputs, stdin, piped, pos)
+                        piped = tok.strip() in ("|", "|&")
+                    words, inputs, stdin, target = [], [], None, None
             continue
         if tok:
             words.append(tok)
     if words:
-        yield words, inputs
+        yield Segment(words, inputs, stdin, piped, len(command) + 1)
 
 
 def name_of(word):
@@ -346,6 +451,8 @@ TEXT_FLAGS = {"pr": {"-t", "--title", "-b", "--body", "-c", "--comment", "--subj
               "project": {"--title", "--body", "-d", "--description", "--readme"},
               "alias": set(),
               "api": set()}
+HOW_TO_POST = ("Write the text to a file in an earlier, separate call, then pass its absolute "
+               "path written out, without a variable.")
 FILE_FLAGS = {"--body-file", "--notes-file", "--input"}
 VALUE_FLAGS = {"-R", "--repo", "-B", "--base", "-H", "--head", "--header", "-l", "--label",
                "-a", "--assignee", "-r", "--reviewer", "-m", "--milestone", "-p", "--project",
@@ -375,7 +482,9 @@ def gh_subcommand(args):
     return None
 
 
-def check_gh(cwd, args, inputs, bodies, assigns, substituted):
+def check_gh(cwd, args, inputs, bodies, stdin_read, assigns, substituted):
+    """`bodies`: every heredoc of the command, all checked, since one may rewrite a file
+    this post reads. `stdin_read`: stdin is one of them, or one of the files `inputs`."""
     sub = gh_subcommand(args)
     if not sub:
         return
@@ -434,15 +543,15 @@ def check_gh(cwd, args, inputs, bodies, assigns, substituted):
         if ("$(" in value or "`" in value) and not HEREDOC_CAT.fullmatch(value):
             if any(s.strip() and s.strip() in value for s in substituted):
                 raise Deny(f"The {where} value of `gh {group}` comes from a command "
-                           "substitution, which cannot be checked before it is posted. Write "
-                           "the text to a file and pass the file.")
+                           "substitution, which cannot be checked before it is posted. "
+                           + HOW_TO_POST)
     texts = [(w, v) for w, v in texts if not HEREDOC_CAT.fullmatch(v)]
     texts += [("heredoc", b) for b in bodies]
     for path in files:
         if path == "-":
-            if not bodies and not inputs:
+            if not stdin_read:
                 raise Deny(f"`gh {group}` would read its text from stdin, which cannot be "
-                           "checked before it is posted. Write it to a file and pass the file.")
+                           "checked before it is posted. " + HOW_TO_POST)
             continue
         full = os.path.join(cwd, os.path.expanduser(path))
         try:
@@ -451,7 +560,10 @@ def check_gh(cwd, args, inputs, bodies, assigns, substituted):
             with open(full, encoding="utf-8", errors="replace") as f:
                 texts.append((f"file {path}", f.read()))
         except OSError:
-            raise Deny(f"Cannot read `{path}`, which `gh {group}` would post.") from None
+            why = ("The gate does not expand shell variables." if "$" in path else
+                   "The gate reads the file before this command runs.")
+            raise Deny(f"Cannot read `{path}`, which `gh {group}` would post. {why} "
+                       + HOW_TO_POST) from None
     if group == "api" and (endpoint or "").strip("/") == "graphql":
         if any(re.search(r"\bmutation\b", t) and GRAPHQL_WRITES.search(t) for _, t in texts):
             raise Deny("This GraphQL mutation changes refs or merges pull requests, the way a "
@@ -533,13 +645,43 @@ def restore_hooks():
     return []
 
 
-def check(command, cwd, depth=0):
-    """Return the directories a push in `command` runs from; raise Deny."""
+def pushes_or_posts(command):
+    return ((GIT.search(command) and re.search(r"\bpush\b", command))
+            or GH_WRAPPED.search(" " + command))
+
+
+def check_substitution(body, cwd, depth, bodies):
+    try:
+        return check(body, cwd, depth + 1, bodies)
+    except ValueError:  # as in main(): what cannot be parsed is denied only for these
+        if pushes_or_posts(body):
+            raise
+        return []
+
+
+def check(command, cwd, depth=0, outer=()):
+    """Return the directories a push in `command` runs from; raise Deny. `outer`: the
+    heredoc bodies of the command this one is a part of."""
     check_raw(command)
-    stripped, bodies = split_heredocs(command)
-    substituted = substitutions(stripped)
-    pushes, here = [], cwd
-    for words, inputs in segments(stripped):
+    stripped, found = split_heredocs(command, len(outer))
+    stripped = stripped.replace("\\\n", "")
+    bodies = [*outer, *(body for body, _ in found)]
+    quoted, plain = substitutions(stripped)
+    # A substitution runs where the command it is part of runs; one in a heredoc body,
+    # where the command that reads the heredoc does.
+    waiting = list(quoted)
+    for m in HEREDOC_READ.finditer(stripped):
+        n = int(m.group(1)) - len(outer)
+        if 0 <= n < len(found) and found[n][1]:
+            waiting += [(m.start(), b) for _, b in substitutions(found[n][0], heredoc=True)[0]]
+    waiting.sort(key=lambda w: w[0])
+    substituted = [body for _, body in quoted]
+    pushes, here, cat_heredoc = [], cwd, False
+    for words, inputs, stdin, piped, end in segments(plain):
+        while waiting and waiting[0][0] < end:
+            pushes += check_substitution(waiting.pop(0)[1], here, depth, bodies)
+        stdin_read = stdin in ("file", "heredoc") or (stdin is None and piped and cat_heredoc)
+        cat_heredoc = stdin == "heredoc" and words == ["cat"]  # passes its heredoc on unchanged
         assigns, cmd = command_words(words)
         if not cmd:
             continue
@@ -557,13 +699,13 @@ def check(command, cwd, depth=0):
                 raise Deny("This push overrides HOME or git's config environment, which can "
                            "take the pre-push gate out. Push without the override.")
         elif name == "gh":
-            check_gh(here, cmd[1:], inputs, bodies, assigns, substituted)
+            check_gh(here, cmd[1:], inputs, bodies, stdin_read, assigns, substituted)
         elif name in SHELLS and "-c" in cmd[1:] and depth < MAX_DEPTH:
             k = cmd.index("-c", 1)
             if k + 1 < len(cmd):
-                pushes += check(cmd[k + 1], here, depth + 1)
+                pushes += check(cmd[k + 1], here, depth + 1, bodies)
         elif name == "eval" and depth < MAX_DEPTH:
-            pushes += check(" ".join(cmd[1:]), here, depth + 1)
+            pushes += check(" ".join(cmd[1:]), here, depth + 1, bodies)
         else:
             names = [name_of(w) for w in cmd]
             for k, n in enumerate(names):
@@ -575,6 +717,8 @@ def check(command, cwd, depth=0):
                 if (n == "gh" and gh_subcommand(cmd[k + 1:])) or GH_WRAPPED.search(cmd[k]):
                     raise Deny(f"A `gh` post runs inside `{cmd[0]}`, where the gate cannot check "
                                "it. Run it as a plain command of its own.")
+    for _, body in waiting:  # after the last command, such as `> "$(...)"` alone
+        pushes += check_substitution(body, here, depth, bodies)
     if pushes and CONFIG_ENV.search(command):  # e.g. `export HOME=/tmp; git push`
         raise Deny("This push overrides HOME or git's config environment, which can take the "
                    "pre-push gate out. Push without the override.")
@@ -619,7 +763,7 @@ def main():
         print(f"BLOCKED (ccguard push-gate): {denial}", file=sys.stderr)
         return 2
     except Exception as e:  # noqa: BLE001
-        if (GIT.search(command) and re.search(r"\bpush\b", command)) or GH_WRAPPED.search(" " + command):
+        if pushes_or_posts(command):
             reason = ("cannot be parsed (unbalanced quotes?)" if isinstance(e, ValueError)
                       else f"made the gate fail ({e.__class__.__name__})")
             print(f"BLOCKED (ccguard push-gate): this command {reason}. Run the push or post "

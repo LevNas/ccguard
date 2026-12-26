@@ -471,6 +471,260 @@ def test_gh_unreadable_text():
     case("allowed: clean gh inside bash -c", "bash -c 'gh pr comment 1 -b hi'", 0, gh_setup())
 
 
+UNRELATED = "python3 - <<'EOF'\nprint(1)\nEOF\n"
+FROM_PIPE = "cat body.md | gh pr comment 1 --body-file -"
+
+
+def test_gh_stdin_owner():
+    """A heredoc makes stdin readable only for the command it is attached to."""
+    for name, cmd in (
+            ("before the post", UNRELATED + FROM_PIPE),
+            ("after the post", FROM_PIPE + "\n" + UNRELATED),
+            ("before a post in $(...)", UNRELATED + "x=$(" + FROM_PIPE + ")"),
+            ("before gh api --input -", UNRELATED + "cat body.md | gh api markdown --input -")):
+        case(f"denied: stdin from a pipe, unrelated heredoc {name}", cmd, 2, gh_setup("hi"))
+    case("denied: a heredoc changed on its way to gh",
+         "sed s/a/b/ <<'EOF' | gh pr comment 1 --body-file -\nclean\nEOF", 2, gh_setup())
+    case("denied: a plain cat with a heredoc, not piped into gh",
+         "cat <<'EOF'\nclean\nEOF\ngh pr comment 1 --body-file -", 2, gh_setup())
+    case("denied: a heredoc without its end",
+         "gh pr comment 1 --body-file - <<'EOF'\nclean", 2, gh_setup())
+    case("allowed: own heredoc", "gh pr comment 1 --body-file - <<'EOF'\nclean\nEOF", 0,
+         gh_setup())
+    case("allowed: own heredoc after an unrelated one",
+         UNRELATED + "gh pr comment 1 --body-file - <<-'END'\n\tclean\n\tEND", 0, gh_setup())
+    case("allowed: heredoc through a plain cat",
+         "cat <<'EOF' | gh pr comment 1 --body-file -\nclean\nEOF", 0, gh_setup())
+    case("allowed: heredoc through a plain cat, gh on the next line",
+         "cat <<'EOF' |\nclean\nEOF\ngh pr comment 1 --body-file -", 0, gh_setup())
+    case("denied: private value through a plain cat",
+         "cat <<'EOF' | gh pr comment 1 --body-file -\nsecret-handle\nEOF", 2, gh_setup())
+    case("denied: a heredoc that rewrites the file the post reads",
+         "cat > body.md <<'EOF'\nsecret-handle\nEOF\ngh pr comment 1 --body-file body.md", 2,
+         gh_setup("hi"))
+
+
+def test_gh_stdin_last_redirection():
+    """Only what the last redirection of stdin itself names is what gh reads."""
+    post, end = "gh pr comment 1 --body-file -", "\nclean\nEOF"
+    for name, cmd in (("a heredoc on another descriptor", f"{FROM_PIPE} 3<<'EOF'{end}"),
+                      ("a file on another descriptor", f"{FROM_PIPE} 3< body.md"),
+                      ("a here-string after a heredoc", f"{post} <<'EOF' <<< \"$X\"{end}"),
+                      ("a descriptor after a heredoc", f"{post} <<'EOF' <&3{end}"),
+                      ("a descriptor after a file", f"{post} < body.md <&3"),
+                      ("a descriptor, with a heredoc in the pipe",
+                       f"cat <<'EOF' | {post} <&3{end}"),
+                      ("a cat that reads a file after its heredoc",
+                       f"cat <<'EOF' < private.md | {post}{end}")):
+        case(f"denied: stdin from {name}", cmd, 2, gh_setup("hi"))
+    case("denied: private file after a clean heredoc", f"{post} <<'EOF' < body.md{end}", 2,
+         gh_setup("secret-handle"))
+    case("allowed: own heredoc after a file", f"{post} < body.md <<'EOF'{end}", 0, gh_setup("hi"))
+    case("allowed: own heredoc on descriptor 0", f"{post} 0<<'EOF'{end}", 0, gh_setup())
+    case("allowed: a number before the heredoc is an argument",
+         f"gh pr comment --body-file - 1 <<'EOF'{end}", 0, gh_setup())
+    case("allowed: output redirected next to a heredoc", f"{post} <<'EOF' 2>&1 >/dev/null{end}",
+         0, gh_setup())
+
+
+def elsewhere(body="hi"):
+    """gh_setup, with a subdirectory and two repositories next to the work one: `own` sets
+    its own hooks path (gate not active), the origin of `private` is a skipped remote."""
+    def setup(repo):
+        gh_setup(body, skip=[r"someone/private"])(repo)
+        os.mkdir(os.path.join(repo.work, "sub"))
+        for name in ("own", "private"):
+            repo.git(repo.base, "init", "-q", os.path.join(repo.base, name))
+        repo.git(os.path.join(repo.base, "own"), "config", "core.hooksPath", ".husky")
+        repo.git(os.path.join(repo.base, "private"), "remote", "add", "origin",
+                 "git@github.com:someone/private.git")
+    return setup
+
+
+def test_substitutions_checked_where_they_run():
+    for q in ('x=$({})', 'x="$({})"', "x=`{}`"):
+        post = q.format("gh pr comment 1 --body-file body.md")
+        case(f"allowed: relative file, cd after it: {q}", f"{post}; cd sub; echo", 0, elsewhere())
+        case(f"denied: relative file, cd before it: {q}", f"cd sub; {post}", 2, elsewhere())
+        post = q.format("gh pr comment 1 -b secret-handle")
+        case(f"denied: private value, cd to a skipped origin after it: {q}",
+             f"{post}; cd ../private; echo", 2, elsewhere())
+        case(f"allowed: private value, cd to a skipped origin before it: {q}",
+             f"cd ../private; {post}", 0, elsewhere())
+        push = q.format("git push origin feat")
+        case(f"denied: push where the gate is off, cd after it: {q}",
+             f"cd ../own; {push}; cd {{work}}; echo", 2, elsewhere())
+        case(f"allowed: push where the gate is on, cd after it: {q}", f"{push}; cd ../own; echo", 0,
+             elsewhere())
+    case("denied: in a redirection without a command",
+         '> "$(git push --no-verify origin feat)"', 2)
+    case("allowed: cd inside an unquoted $(...)",
+         "x=$(cd sub && gh pr comment 1 --body-file ../body.md)", 0, elsewhere())
+    case("denied: quoted $(...) as the argument of cd",
+         'cd "$(gh pr comment 1 --body-file ../body.md)"', 2, elsewhere())
+
+
+def test_substitutions_with_comments():
+    case("allowed: apostrophe in a comment in $(...), then a push",
+         "x=\"$(\n# don't page\ngit log -1\n)\"; git push origin feat", 0)
+    case("allowed: parenthesis in a comment in $(...), then a push",
+         "x=\"$(\n# 1) first\ngit log -1\n)\"; git push origin feat", 0)
+    case("allowed: backticks in a comment", "# never `git push --no-verify`\ngit log -1", 0)
+    case("denied: after a comment in $(...)",
+         "x=\"$(\n# don't page\ngit push --no-verify origin feat\n)\"", 2)
+    case("denied: '#' inside a word is not a comment",
+         'echo a#b; x="$(git push --no-verify origin feat)"', 2)
+    # An apostrophe in a comment is not a quote.
+    note = "x=\"$(\n# don't page\n{}\n)\""
+    case("allowed: read-only gh after a comment in $(...)", note.format("gh pr view 1"), 0,
+         gh_setup())
+    case("denied: core.hooksPath after a comment in $(...)",
+         note.format("git config core.hooksPath /x"), 2)
+    for text, code in (("# clean", 0), ("# secret-handle", 2)):
+        case(f"{'denied' if code else 'allowed'}: heredoc {text!r} after a comment in $(...)",
+             note.format(f"gh pr comment 1 --body-file - <<'EOF'\n{text}\nEOF"), code, gh_setup())
+    case("allowed: relative file after a long comment in $(...), cd after it",
+         note.format("# " + "it's long " * 10 + '\ny="$(gh pr comment 1 --body-file body.md)"; cd sub'),
+         0, elsewhere())
+    case("allowed: push after a $(...) the parser cannot read at all",
+         "x=\"$(echo $'it\\'s')\"; git push origin feat", 0)
+    # Read as '...', the quote would go on to the comment and hide what is between.
+    case("denied: push in a $(...) after $'...' with an escaped quote",
+         "echo $'it\\'s' \"$(git push --no-verify origin feat)\" # don't", 2)
+    case("denied: push in a $(...) the parser cannot read at all",
+         "x=\"$(echo $'it\\'s'; git push --no-verify origin feat)\"", 2)
+
+    # Two apostrophes in comments are a pair of quotes to a parser that keeps comments.
+    for cmd in ("git push --no-verify origin feat", "git config core.hooksPath /x",
+                "gh pr comment 1 -b secret-handle"):
+        case(f"denied: between two comments: {cmd}", f"# don't\n{cmd}\n# don't", 2, gh_setup())
+        case(f"denied: after one comment: {cmd}", f"# don't\n{cmd}", 2, gh_setup())
+    for cmd in ("gh pr view 1", "git push origin feat", "gh pr comment 1 --body-file body.md"):
+        case(f"allowed: after one comment: {cmd}", f"# don't page\n{cmd} # it's fine", 0,
+             gh_setup("hi"))
+    case("allowed: a gh post only named in a comment", "# gh pr comment 1 -b x\ngit log -1", 0,
+         gh_setup())
+    case("denied: heredoc line that looks like a comment",
+         "# don't\ngh pr comment 1 --body-file - <<'EOF'\n# secret-handle\nEOF", 2, gh_setup())
+
+
+def test_comment_only_at_a_word_start():
+    push = '"$(git push --no-verify origin feat)"'
+    for word in ("\\ ", "'a '", '"a "', "$(date)", "$(echo $(date) )", "<(true)"):
+        case(f"denied: {word}# is not a comment", f"echo {word}#{push}", 2)
+    # Read as text, the two apostrophes would hide what is between them.
+    for start in ("(true)", "true;", "echo \\\\ ", "echo $(date) ", "echo $( (true) )\n"):
+        case(f"denied: after the comment in {start + '#'!r}",
+             f"{start}# don't\nx={push} # don't", 2)
+    for word in ("\\ ", "$(date)", "<(true)"):
+        case(f"allowed: {word}# in $(...), then a push",
+             f'x="$(echo {word}#)"; git push origin feat', 0)
+    case("denied: after a comment right behind a subshell in $(...)",
+         'x="$( (true)# 1)\ngit push --no-verify origin feat\n)"', 2)
+    case("allowed: comment after a subshell in $(...), then a push",
+         "x=\"$( (true)# 1) don't\n)\"; git push origin feat", 0)
+
+
+
+def test_hash_that_is_not_a_comment():
+    """What follows on the line runs in bash, zsh or both, so it must stay in sight."""
+    for text in ("echo ${x:-a # }", "echo ${x/ #/}", "echo ${x:-${y:- # } # }", "(( 2 #1 ))",
+                 "[[ a == (#i)A ]]", "echo $(case a in a) echo b;; esac)#", "echo ${(j: # :)x}",
+                 "[[ a == (a)# ]]", "echo (a)#", "case a in b);; (a)#) ;; esac",
+                 "case a in b);;\n(a)#) ;; esac"):
+        for cmd in ("git push --no-verify origin feat", "git config core.hooksPath /x",
+                    "gh pr comment 1 -b secret-handle"):
+            case(f"denied: {text}; {cmd}", f"{text}; {cmd}", 2, gh_setup())
+    case("denied: after a comment with an apostrophe",
+         "# don't\necho ${x:-a # }; git push --no-verify origin feat", 2)
+    case("allowed: `${x:-a # }` in $(...), then a push",
+         'x="$(echo ${x:-a # })"; git push origin feat', 0)
+    for start in ("(true)", "true && (true)", "( (true) )", "echo a\n(true)"):
+        case(f"allowed: comment right after {start}",
+             f"{start}# it's fine\n# don't page\ngit push origin feat", 0)
+
+
+def test_redirection_right_after_an_operator():
+    push = "git push --no-verify origin feat"
+    for cmd in (f"echo $(</dev/null {push})", f"echo $(>/dev/null {push})",
+                f"true;</dev/null {push}", f"true\n</dev/null {push}", f"true&&>/dev/null {push}",
+                f"true|</dev/null {push}", f"(true)>/dev/null;{push}"):
+        case(f"denied: {cmd!r}", cmd, 2)
+    case("denied: private file in `;<`", "true;<body.md gh pr comment 1 --body-file -", 2,
+         gh_setup("secret-handle"))
+    case("allowed: clean file in `;<`", "true;<body.md gh pr comment 1 --body-file -", 0,
+         gh_setup("hi"))
+    case("denied: private value after `&>`", "gh pr comment 1 &>/dev/null -b secret-handle", 2,
+         gh_setup())
+    case("denied: <(...) as the file", "gh pr comment 1 --body-file <(cat body.md)", 2,
+         gh_setup("hi"))
+    for cmd in ("x=$(<body.md); git push origin feat", "(git push origin feat)>/dev/null 2>&1",
+                "git push origin feat&>/dev/null", "git push origin feat 2>&1|tail -3"):
+        case(f"allowed: {cmd}", cmd, 0)
+
+
+def test_unquoted_heredoc_runs_substitutions():
+    for word, code in (("EOF", 2), ("'EOF'", 0), ('"EOF"', 0)):
+        verdict = "denied" if code else "allowed"
+        for body in ("$(git push --no-verify origin feat)", "it's `git push --no-verify`",
+                     '"$(gh pr comment 1 --body-file private.md)"'):
+            case(f"{verdict}: <<{word} with {body!r}", f"cat <<{word}\n{body}\nEOF", code,
+                 gh_setup())
+    case("denied: in a heredoc inside $(...)",
+         'x="$(cat <<EOF\n$(git push --no-verify origin feat)\nEOF\n)"', 2)
+    case("denied: in a heredoc inside bash -c, after another heredoc",
+         "cat <<'A'\nx\nA\nbash -c 'cat <<EOF\n$(git push --no-verify origin feat)\nEOF'", 2)
+    case("denied: checked where the heredoc is read",
+         "cat <<EOF; cd {work}\n$(git push origin feat)\nEOF", 2, active=False)
+    case("allowed: escaped in an unquoted heredoc",
+         "cat <<EOF\n\\$(git push --no-verify) and \\`git push --no-verify\\`\nEOF", 0)
+    case("allowed: clean commands in an unquoted heredoc",
+         "git commit -F - <<EOF\nit's $(git log -1 --format=%h) (don't care)\nEOF", 0)
+
+
+def test_substitutions_are_checked():
+    """What a quoted $(...) or backticks run is checked like the command itself."""
+    post = "gh pr comment 1 -b 'secret-handle'"
+    for name, cmd in (("quoted $(...)", f'x="$({post})"'),
+                      ("backticks", f"x=`{post}`"),
+                      ("nested $(...)", f'x="$(echo "$({post})")"'),
+                      ("a flag value", f'gh pr view "$({post})"'),
+                      ("stdin from a pipe", f'x="$({FROM_PIPE})"'),
+                      ("after a quoted parenthesis", f"x=\"$(echo ')'; {post})\""),
+                      ("inside bash -c", f"bash -c 'x=\"$(gh pr comment 1 -b secret-handle)\"'")):
+        case(f"denied: gh post in {name}", cmd, 2, gh_setup("hi"))
+    case("denied: private heredoc of a gh post in $(...)",
+         "x=\"$(gh pr comment 1 --body-file - <<'EOF'\nsecret-handle\nEOF\n)\"", 2, gh_setup())
+    for cmd in ('x="$(git push --no-verify origin feat)"',
+                'echo "$(git push --no-verify origin feat)"',
+                "x=`git push --no-verify origin feat`",
+                'x="$(git config core.hooksPath /x)"'):
+        case(f"denied: {cmd}", cmd, 2)
+    case("denied: push in $(...) where the gate is not active", 'x="$(git push origin feat)"', 2,
+         active=False)
+    case("allowed: push in $(...) where the gate is active", 'x="$(git push origin feat 2>&1)"', 0)
+    for cmd in ('x="$(gh pr comment 1 --body-file body.md)"',
+                "x=\"$(gh pr comment 1 --body-file - <<'EOF'\nclean\nEOF\n)\"",
+                "x=\"$(echo ')'; gh pr comment 1 -b hi)\"",
+                'x="$(gh pr view 3 --json title)"', 'x="$(git log -1)"',
+                "git commit -m 'never `git push --no-verify` or $(gh pr comment 1 -b secret-handle)'"):
+        case(f"allowed: {cmd!r}", cmd, 0, gh_setup("hi"))
+
+
+def test_gh_denial_says_what_to_do():
+    """The denials that led to repeated retries name the way that works."""
+    for name, cmd, reason in (
+            ("file not there yet", "echo hi > new.md; gh pr comment 1 --body-file new.md",
+             "before this command runs"),
+            ("path in a variable", "B=.; gh pr comment 1 --body-file $B/body.md",
+             "does not expand shell variables"),
+            ("stdin", FROM_PIPE, "stdin"),
+            ("substitution", 'gh pr comment 1 --body "$(cat body.md)"', "substitution")):
+        err = case(f"denied: {name}", cmd, 2, gh_setup("hi"))
+        check(f"says why and how: {name}",
+              all(t in err for t in (reason, "earlier, separate call", "absolute path")), err)
+
+
 def test_gh_destination():
     case("allowed: skipped origin", "gh pr create -t t -b 'secret-handle'", 0,
          gh_setup(skip=SKIP_ORIGIN))

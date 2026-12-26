@@ -2,6 +2,56 @@
 
 All notable changes to this project will be documented in this file.
 
+## [0.3.2] - 2026-12-26
+
+### Fixed
+- **push-gate: a heredoc anywhere in the command made stdin count as checked.**
+  `python3 - <<'EOF' ... EOF` followed by `... | gh api ... --input -` went through, though
+  the piped text had not been read. Stdin now counts as read only when the last redirection
+  of the post's own stdin is a heredoc or a file, or when a plain `cat <<EOF |` feeds it.
+  A heredoc or file on another descriptor (`3<<EOF`), or one followed by `<<<` or `<&3`,
+  does not count. The bodies of all heredocs are still checked for every post, since one
+  may rewrite a file the post reads.
+- **push-gate: commands inside `"$(...)"` and backticks were not checked.** An assignment
+  such as `x="$(gh pr comment ...)"` is one word, so the post in it was not seen; neither
+  was a push with `--no-verify` in the same place, which skips the pre-push gate. What a
+  substitution runs is now checked like the command itself, in the directory it runs in.
+  That includes the substitutions in the body of an unquoted heredoc (`<<EOF`).
+- **push-gate: a command right after an operator and a redirection was not checked**, as in
+  `true;</dev/null git push --no-verify`: `;<` was read as one redirection.
+- **push-gate: comments were read as part of the command.** The apostrophes of two comments
+  made a pair of quotes that hid the commands between them, such as a push with
+  `--no-verify`. The other way round, `gh pr view` after `# don't` was denied. Comments are
+  now left out before the command is parsed, except inside parentheses and where the `#`
+  may not start one, as in `${x:-a # }`.
+
+### Changed
+- **push-gate: a denial for text that cannot be read says what to do**: write the file in an
+  earlier, separate call and pass its absolute path without a variable. "Cannot read" also
+  says why: the file is read before the command runs, or the path holds a variable.
+
+### Verified
+- 661 git and gh commands from past sessions run through 0.3.1 and this version, as text:
+  one verdict differs, the command that showed the first bug (now denied).
+- 6,000 commands joined at random from 48 clean and 24 bad pieces. Of the 3,000 with a bad
+  piece, none is newly allowed; 4 still are, as before (#7). Of the 3,000 with clean pieces
+  only, 230 are newly allowed, each denied before because of a comment, and 29 are newly
+  denied, each a post in quotes or backticks after a `cd`, of a relative file that is not in
+  the directory it names.
+- 62 forms with a `#`, each followed by a command on the same line, run in bash and zsh:
+  the gate leaves out that command only where neither shell runs it.
+
+### Known
+- The text a post takes from an unquoted heredoc (`<<EOF`) or a shell variable (`-b "$X"`)
+  is checked as written, not as the shell expands it. #7 lists this and other forms that
+  are not checked yet.
+- Comments inside `( ... )` and an unquoted `$( ... )` are still read as part of the
+  command, so two with an apostrophe can hide what is between them. After a `#` that may
+  not start a comment, as in `(( 2 #1 ))`, a quoted substitution on the same line is not
+  checked. Both are as before (#7).
+- A `cd` in a subshell (`(cd x && ...)`) is taken to last for the rest of the command, as
+  before.
+
 ## [0.3.1] - 2026-10-20
 
 ### Changed
