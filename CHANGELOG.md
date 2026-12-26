@@ -25,7 +25,7 @@ All notable changes to this project will be documented in this file.
 - With the wrapper in force, the 766 commands as text: 37 are no longer denied, each because
   the text could not be read; none is newly denied. Of 1,500 random commands with a bad piece,
   no private value in plain sight and no `git push --no-verify` is let through.
-- The 31 forms push-gate leaves to the wrapper, run in bash and zsh: the wrapper checks each.
+- The 33 forms push-gate leaves to the wrapper, run in bash and zsh: the wrapper checks each.
 - 24 ways to hand a text to a post, run in bash and zsh with a recording fake in place of the
   real gh: a private value never reaches it, a clean text does.
 

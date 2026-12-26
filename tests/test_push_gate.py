@@ -781,7 +781,8 @@ PLAIN = ("{}", "X=1 {}", "env X=1 {}", "command {}", "time {}", "timeout 9 {}", 
          "timeout 9 bash -c \"bash -ec '{}'\"", 'x="$({})"', 'echo "$({})"', "for i in 1 2; do {}; done",
          "cd . && {}", "bash -c 'cd . && {}'", "zsh -f -c '{}'", "zsh -f -ec '{}'",
          "set -euo pipefail; export A=1; test -n x && [ -n x ] && {}", "sh ./no-such.sh; {}",
-         "/bin/true; ./no-such.sh; {}", "case a in a) {};; esac")
+         "/bin/true; ./no-such.sh; {}", "case a in a) {};; esac", "if [[ -n x ]]; then {}; fi",
+         "~/no-such.sh; {}")
 # Ways that change what gh is, or may.
 AROUND = ("PATH=/usr/bin; {}", "PATH=/usr/bin {}", "env PATH=/usr/bin {}", "PATH+=:/x; {}",
           "export A=1 PATH=/usr/bin; {}", "unset PATH; {}", "typeset -x PATH=/usr/bin\n{}",
@@ -798,7 +799,9 @@ AROUND = ("PATH=/usr/bin; {}", "PATH=/usr/bin {}", "env PATH=/usr/bin {}", "PATH
           "if . ./env.sh; then {}; fi", "while . ./env.sh; do {}; done", "\\. ./env.sh; {}",
           "conda activate x && {}", "nvm use 20; {}", "a-function-perhaps; {}",
           "for i in 1 2; do {}; conda activate x; done", "export $(cat .env); {}",
-          "export \"$(cat .env)\"; {}", "noglob . ./env.sh; {}", "trap true EXIT; {}")
+          "export \"$(cat .env)\"; {}", "noglob . ./env.sh; {}", "trap true EXIT; {}",
+          "X+=/a . ./env.sh; {}", "A[1]=/a . ./env.sh; {}", "for i do . ./env.sh; done; {}",
+          "for i in a; {{ . ./env.sh; }}; {}", "if [[ -n x ]] . ./env.sh; {}", "$X/a; {}")
 SHELLS_AROUND = ("zsh -c '{}'", "zsh -ec '{}'", "bash -lc '{}'", "bash -l -c '{}'", "zsh -i -c '{}'", "bash --login -c '{}'",
                  "bash -o errexit -l -c '{}'", "bash --rcfile /x -i -c '{}'", "bash --rcfile=/x -ic '{}'",
                  "bash -eo pipefail -lc '{}'", "zsh -o login -c '{}'",

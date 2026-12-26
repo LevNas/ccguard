@@ -462,7 +462,7 @@ MAY_CHANGE_GH = re.compile(
 # Commands that leave the shell they run in as it is. Any other name may be a function that
 # changes PATH (`conda activate`), or `.`. A command named by a path is a program: it cannot.
 LEAVES_SHELL = set("""
-    [ [[ ]] : ;; ;& ;;& case esac fi done for select in break continue exit return shift wait true
+    [ [[ : ;; ;& ;;& case esac fi done for select in break continue exit return shift wait true
     false test echo printf cd pushd popd pwd set jobs kill sleep type which whence
     cat tee head tail grep egrep fgrep rg sed awk gawk cut sort uniq tr wc nl diff cmp comm paste
     column fold fmt tac rev xxd od base64 sha256sum md5sum seq date basename dirname realpath
@@ -525,7 +525,9 @@ def leaves_shell(cmd):
     """Whether the command surely changes nothing in the shell that runs it."""
     if cmd[0] in DECLARES:  # what `export $(cat .env)` sets is not known
         return all(re.fullmatch(r"-\w+|\w+(=.*)?", w, re.S) for w in cmd[1:])
-    return cmd[0] in LEAVES_SHELL or "/" in cmd[0]
+    if cmd[0] in ("[", "[[", "for", "select"):  # a command may follow without a `;`
+        return cmd[-1] in ("]", "]]") if cmd[0][0] == "[" else not {"do", "{"} & set(cmd)
+    return cmd[0] in LEAVES_SHELL or bool(re.fullmatch(r"[\w.~+@%-]*/[\w./+@%-]*", cmd[0]))
 
 
 def leave(reason):
