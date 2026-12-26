@@ -30,17 +30,19 @@ variable|project|api`, and the files, redirected files and heredocs they
 read, against the content patterns of lib/ccguard_content.py. Text the
 shell would produce by command substitution (`$(...)` or backticks outside
 single quotes) and stdin from a pipe cannot be read first and are denied;
-`--body "$(cat <<'EOF' ... EOF)"` is read from the heredoc. A gh post
+`--body "$(cat <<'EOF' ... EOF)"` is read from the heredoc, and stdin from
+the post's own heredoc or a plain `cat <<EOF |` before it. A gh post
 wrapped in another command is denied. `gh release create` (a tag),
 `gh repo sync`, `gh alias set`, and `gh api` writes to refs, contents,
 merges and releases (REST, or GraphQL ref and merge mutations) are denied:
 they change a repository the way a push would. `gh pr merge` is left to the
 permission rules (ask).
 
-`bash -c`, `sh -c` and `eval` strings are checked like the command itself.
-The guard is for a cooperating agent: it stops mistakes and shortcuts, not
-a determined attempt to defeat it. Server-side branch protection and push
-protection remain the real guarantee for a public repository.
+`bash -c`, `sh -c` and `eval` strings, and what a command substitution runs,
+are checked like the command itself. The guard is for a cooperating
+agent: it stops mistakes and shortcuts, not a determined attempt to defeat
+it. Server-side branch protection and push protection remain the real
+guarantee for a public repository.
 
 Fails closed: for a command that pushes or posts, anything that cannot be
 checked is denied. Other commands are never touched.
@@ -70,6 +72,7 @@ PREFIXES = {"!", "{", "}", "if", "then", "else", "elif", "do", "while", "until",
 SHELLS = {"bash", "sh", "zsh", "dash", "ksh"}
 SWITCH_USER = {"sudo", "doas", "su", "runuser", "pkexec"}
 HEREDOC = re.compile(r"(?<!<)<<(-?)[ \t]*(['\"]?)([A-Za-z_][A-Za-z0-9_]*)\2")
+HEREDOC_READ = "CCGUARD_HEREDOC"  # replaces the delimiter of a heredoc whose body was read
 HEREDOC_CAT = re.compile(r"\$\(\s*cat\s+<<-?\s*['\"]?\w+['\"]?\s*\)\s*", re.S)
 
 GIT = re.compile(r"\bgit\b")
@@ -104,7 +107,8 @@ WRITES = re.compile(r">|\b(tee|rm|rmdir|mkdir|chmod|chown|mv|cp|ln|link|truncate
 # ------------------------------------------------------------------ parsing
 
 def split_heredocs(command):
-    """The command without heredoc bodies, and the bodies."""
+    """The command without heredoc bodies, and the bodies. A heredoc whose body was
+    taken out keeps its operator as `<<CCGUARD_HEREDOC`."""
     lines = command.split("\n")
     kept, bodies = [], []
     i = 0
@@ -120,9 +124,34 @@ def split_heredocs(command):
                 j += 1
             if j >= len(lines):  # no terminator: keep the rest as commands
                 break
+            kept[-1] = kept[-1].replace(m.group(0), f"<<{HEREDOC_READ}", 1)
             bodies.append("\n".join(body))
             i = j + 1
     return "\n".join(kept), bodies
+
+
+def closing_paren(text, i):
+    """Index of the `)` that closes a parenthesis opened just before i; the end of the
+    text when there is none. Quoted parentheses do not count."""
+    quote, n = None, len(text)
+    while i < n:
+        c = text[i]
+        if quote == "'":
+            quote = None if c == "'" else quote
+        elif c == "\\":
+            i += 1
+        elif c == "$" and text.startswith("(", i + 1):
+            i = closing_paren(text, i + 2)
+        elif quote == '"':
+            quote = None if c == '"' else quote
+        elif c in "'\"":
+            quote = c
+        elif c == "(":
+            i = closing_paren(text, i + 1)
+        elif c == ")":
+            return i
+        i += 1
+    return n
 
 
 def substitutions(text):
@@ -147,28 +176,29 @@ def substitutions(text):
             i = j + 1
             continue
         elif c == "$" and text.startswith("(", i + 1):
-            depth, j = 1, i + 2
-            while j < n and depth:
-                depth += {"(": 1, ")": -1}.get(text[j], 0)
-                j += 1
-            out.append(text[i + 2:j - 1])
-            i = j
+            j = closing_paren(text, i + 2)
+            out.append(text[i + 2:j])
+            i = j + 1
             continue
         i += 1
     return out
 
 
 def segments(command):
-    """Yield (words, input files) per simple command; redirections removed."""
+    """Yield (words, input files, heredoc, piped) per simple command; redirections
+    removed. `heredoc`: stdin is a heredoc whose body was read. `piped`: stdin is the
+    output of the command before it."""
     lexer = shlex.shlex(command.replace("\\\n", ""), posix=True, punctuation_chars=PUNCT)
     lexer.whitespace_split = True
     lexer.whitespace = " \t\r"
     lexer.commenters = ""  # `#` starts a comment only at a word start; never hide text
-    words, inputs, target = [], [], None
+    words, inputs, heredoc, piped, target = [], [], False, False, None
     for tok in lexer:
         if target is not None:
             if target == "<":
                 inputs.append(tok)
+            elif target == "<<" and tok == HEREDOC_READ:
+                heredoc = True
             target = None
             continue
         if tok and all(c in PUNCT for c in tok):
@@ -176,16 +206,17 @@ def segments(command):
                 if words and words[-1].isdigit():
                     words.pop()  # the fd of 2>&1
                 if not tok.endswith("("):
-                    target = "<" if tok in ("<", "<>") else ">"
+                    target = "<" if tok in ("<", "<>") else "<<" if tok == "<<" else ">"
                 continue
             if words:
-                yield words, inputs
-            words, inputs = [], []
+                yield words, inputs, heredoc, piped
+                piped = tok.strip() in ("|", "|&")
+            words, inputs, heredoc = [], [], False
             continue
         if tok:
             words.append(tok)
     if words:
-        yield words, inputs
+        yield words, inputs, heredoc, piped
 
 
 def name_of(word):
@@ -346,6 +377,8 @@ TEXT_FLAGS = {"pr": {"-t", "--title", "-b", "--body", "-c", "--comment", "--subj
               "project": {"--title", "--body", "-d", "--description", "--readme"},
               "alias": set(),
               "api": set()}
+HOW_TO_POST = ("Write the text to a file in an earlier, separate call, then pass its absolute "
+               "path written out, without a variable.")
 FILE_FLAGS = {"--body-file", "--notes-file", "--input"}
 VALUE_FLAGS = {"-R", "--repo", "-B", "--base", "-H", "--head", "--header", "-l", "--label",
                "-a", "--assignee", "-r", "--reviewer", "-m", "--milestone", "-p", "--project",
@@ -375,7 +408,9 @@ def gh_subcommand(args):
     return None
 
 
-def check_gh(cwd, args, inputs, bodies, assigns, substituted):
+def check_gh(cwd, args, inputs, bodies, stdin_read, assigns, substituted):
+    """`bodies`: every heredoc of the command, all checked, since one may rewrite a file
+    this post reads. `stdin_read`: stdin is one of them."""
     sub = gh_subcommand(args)
     if not sub:
         return
@@ -434,15 +469,15 @@ def check_gh(cwd, args, inputs, bodies, assigns, substituted):
         if ("$(" in value or "`" in value) and not HEREDOC_CAT.fullmatch(value):
             if any(s.strip() and s.strip() in value for s in substituted):
                 raise Deny(f"The {where} value of `gh {group}` comes from a command "
-                           "substitution, which cannot be checked before it is posted. Write "
-                           "the text to a file and pass the file.")
+                           "substitution, which cannot be checked before it is posted. "
+                           + HOW_TO_POST)
     texts = [(w, v) for w, v in texts if not HEREDOC_CAT.fullmatch(v)]
     texts += [("heredoc", b) for b in bodies]
     for path in files:
         if path == "-":
-            if not bodies and not inputs:
+            if not stdin_read and not inputs:
                 raise Deny(f"`gh {group}` would read its text from stdin, which cannot be "
-                           "checked before it is posted. Write it to a file and pass the file.")
+                           "checked before it is posted. " + HOW_TO_POST)
             continue
         full = os.path.join(cwd, os.path.expanduser(path))
         try:
@@ -451,7 +486,10 @@ def check_gh(cwd, args, inputs, bodies, assigns, substituted):
             with open(full, encoding="utf-8", errors="replace") as f:
                 texts.append((f"file {path}", f.read()))
         except OSError:
-            raise Deny(f"Cannot read `{path}`, which `gh {group}` would post.") from None
+            why = ("The gate does not expand shell variables." if "$" in path else
+                   "The gate reads the file before this command runs.")
+            raise Deny(f"Cannot read `{path}`, which `gh {group}` would post. {why} "
+                       + HOW_TO_POST) from None
     if group == "api" and (endpoint or "").strip("/") == "graphql":
         if any(re.search(r"\bmutation\b", t) and GRAPHQL_WRITES.search(t) for _, t in texts):
             raise Deny("This GraphQL mutation changes refs or merges pull requests, the way a "
@@ -533,13 +571,17 @@ def restore_hooks():
     return []
 
 
-def check(command, cwd, depth=0):
-    """Return the directories a push in `command` runs from; raise Deny."""
+def check(command, cwd, depth=0, outer=()):
+    """Return the directories a push in `command` runs from; raise Deny. `outer`: the
+    heredoc bodies of the command this one is a part of."""
     check_raw(command)
     stripped, bodies = split_heredocs(command)
+    bodies = [*outer, *bodies]
     substituted = substitutions(stripped)
-    pushes, here = [], cwd
-    for words, inputs in segments(stripped):
+    pushes, here, cat_heredoc = [], cwd, False
+    for words, inputs, heredoc, piped in segments(stripped):
+        stdin_read = heredoc or (piped and cat_heredoc)
+        cat_heredoc = heredoc and words == ["cat"]  # passes its heredoc on unchanged
         assigns, cmd = command_words(words)
         if not cmd:
             continue
@@ -557,13 +599,13 @@ def check(command, cwd, depth=0):
                 raise Deny("This push overrides HOME or git's config environment, which can "
                            "take the pre-push gate out. Push without the override.")
         elif name == "gh":
-            check_gh(here, cmd[1:], inputs, bodies, assigns, substituted)
+            check_gh(here, cmd[1:], inputs, bodies, stdin_read, assigns, substituted)
         elif name in SHELLS and "-c" in cmd[1:] and depth < MAX_DEPTH:
             k = cmd.index("-c", 1)
             if k + 1 < len(cmd):
-                pushes += check(cmd[k + 1], here, depth + 1)
+                pushes += check(cmd[k + 1], here, depth + 1, bodies)
         elif name == "eval" and depth < MAX_DEPTH:
-            pushes += check(" ".join(cmd[1:]), here, depth + 1)
+            pushes += check(" ".join(cmd[1:]), here, depth + 1, bodies)
         else:
             names = [name_of(w) for w in cmd]
             for k, n in enumerate(names):
@@ -575,6 +617,10 @@ def check(command, cwd, depth=0):
                 if (n == "gh" and gh_subcommand(cmd[k + 1:])) or GH_WRAPPED.search(cmd[k]):
                     raise Deny(f"A `gh` post runs inside `{cmd[0]}`, where the gate cannot check "
                                "it. Run it as a plain command of its own.")
+    # In double quotes or backticks a substitution is part of one word above. It is checked
+    # in the directory the command ends in.
+    for body in substituted:
+        pushes += check(body, here, depth + 1, bodies)
     if pushes and CONFIG_ENV.search(command):  # e.g. `export HOME=/tmp; git push`
         raise Deny("This push overrides HOME or git's config environment, which can take the "
                    "pre-push gate out. Push without the override.")

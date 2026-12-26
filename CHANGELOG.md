@@ -2,6 +2,35 @@
 
 All notable changes to this project will be documented in this file.
 
+## [0.3.2] - 2026-12-26
+
+### Fixed
+- **push-gate: a heredoc anywhere in the command made stdin count as checked.**
+  `python3 - <<'EOF' ... EOF` followed by `... | gh api ... --input -` went through, though
+  the piped text had not been read. Stdin now counts as read only for the command the
+  heredoc is attached to, or one that a plain `cat <<EOF |` feeds. The bodies of all
+  heredocs are still checked for every post, since one may rewrite a file the post reads.
+- **push-gate: commands inside `"$(...)"` and backticks were not checked.** An assignment
+  such as `x="$(gh pr comment ...)"` is one word, so the post in it was not seen; neither
+  was a push with `--no-verify` in the same place, which skips the pre-push gate. What a
+  substitution runs is now checked like the command itself.
+
+### Changed
+- **push-gate: a denial for text that cannot be read says what to do**: write the file in an
+  earlier, separate call and pass its absolute path without a variable. "Cannot read" also
+  says why: the file is read before the command runs, or the path holds a variable.
+
+### Verified
+- 595 git and gh commands from past sessions run through 0.3.1 and this version, as text:
+  one verdict differs, the command that showed the first bug (now denied). Nothing is
+  newly allowed.
+
+### Known
+- An unquoted heredoc (`<<EOF`) and a value in a shell variable (`-b "$X"`) are checked as
+  written, not as the shell expands them (#7).
+- A substitution in quotes or backticks is checked in the directory the command ends in, so
+  a `cd` after it can make a relative path unreadable or name another origin.
+
 ## [0.3.1] - 2026-10-20
 
 ### Changed

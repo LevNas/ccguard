@@ -65,8 +65,8 @@ resolutions of merge commits.
 writing `core.hooksPath` (reading it is fine), clearing `CLAUDECODE` or the environment
 around git, overriding `HOME`, `XDG_CONFIG_HOME` or `GIT_CONFIG_*` around a push, a push
 through `sudo`, `git send-pack`, and writes to ccguard's config or plugin files (from Bash,
-and from the Edit/Write tools via `protect-files.py`). `bash -c`, `sh -c` and `eval` strings
-are checked like the command itself.
+and from the Edit/Write tools via `protect-files.py`). `bash -c`, `sh -c` and `eval` strings,
+and what `$(...)` and backticks run, are checked like the command itself.
 
 The hooks directory is checked by its content instead of by command text: before every Bash
 command, ccguard rewrites any hook that differs from what it writes, is missing or is not
@@ -80,8 +80,11 @@ since the rewrite runs before it; push as a separate command.
 **gh posts — PreToolUse.** gh has no hook, so the text it would post is checked before the
 command runs: titles, bodies, notes, comments and descriptions of
 `gh pr|issue|release|gist|repo|label|variable|project`, `gh api` fields, and the files and
-heredocs they read. Text that cannot be read first — stdin from a pipe, `$(...)`, backticks —
-is denied, as is a gh post wrapped in another command. The destination comes from `-R`,
+heredocs they read. Text that cannot be read first — stdin from a pipe, `$(...)`, backticks,
+a file that is not there yet, a path in a shell variable — is denied, as is a gh post wrapped
+in another command. What works: write the text to a file in an earlier call, then pass its
+absolute path written out. Stdin is read from the post's own heredoc, a plain
+`cat <<'EOF' |` before it, or `< file`. The destination comes from `-R`,
 `GH_REPO`, the `gh api` endpoint or gist, else `origin`. Command substitution is denied only
 where the shell would expand it (not inside single quotes), and
 `--body "$(cat <<'EOF' … EOF)"` is read from its heredoc. `gh release create`,

@@ -471,6 +471,82 @@ def test_gh_unreadable_text():
     case("allowed: clean gh inside bash -c", "bash -c 'gh pr comment 1 -b hi'", 0, gh_setup())
 
 
+UNRELATED = "python3 - <<'EOF'\nprint(1)\nEOF\n"
+FROM_PIPE = "cat body.md | gh pr comment 1 --body-file -"
+
+
+def test_gh_stdin_owner():
+    """A heredoc makes stdin readable only for the command it is attached to."""
+    for name, cmd in (
+            ("before the post", UNRELATED + FROM_PIPE),
+            ("after the post", FROM_PIPE + "\n" + UNRELATED),
+            ("before a post in $(...)", UNRELATED + "x=$(" + FROM_PIPE + ")"),
+            ("before gh api --input -", UNRELATED + "cat body.md | gh api markdown --input -")):
+        case(f"denied: stdin from a pipe, unrelated heredoc {name}", cmd, 2, gh_setup("hi"))
+    case("denied: a heredoc changed on its way to gh",
+         "sed s/a/b/ <<'EOF' | gh pr comment 1 --body-file -\nclean\nEOF", 2, gh_setup())
+    case("denied: a plain cat with a heredoc, not piped into gh",
+         "cat <<'EOF'\nclean\nEOF\ngh pr comment 1 --body-file -", 2, gh_setup())
+    case("denied: a heredoc without its end",
+         "gh pr comment 1 --body-file - <<'EOF'\nclean", 2, gh_setup())
+    case("allowed: own heredoc", "gh pr comment 1 --body-file - <<'EOF'\nclean\nEOF", 0,
+         gh_setup())
+    case("allowed: own heredoc after an unrelated one",
+         UNRELATED + "gh pr comment 1 --body-file - <<-'END'\n\tclean\n\tEND", 0, gh_setup())
+    case("allowed: heredoc through a plain cat",
+         "cat <<'EOF' | gh pr comment 1 --body-file -\nclean\nEOF", 0, gh_setup())
+    case("allowed: heredoc through a plain cat, gh on the next line",
+         "cat <<'EOF' |\nclean\nEOF\ngh pr comment 1 --body-file -", 0, gh_setup())
+    case("denied: private value through a plain cat",
+         "cat <<'EOF' | gh pr comment 1 --body-file -\nsecret-handle\nEOF", 2, gh_setup())
+    case("denied: a heredoc that rewrites the file the post reads",
+         "cat > body.md <<'EOF'\nsecret-handle\nEOF\ngh pr comment 1 --body-file body.md", 2,
+         gh_setup("hi"))
+
+
+def test_substitutions_are_checked():
+    """What a quoted $(...) or backticks run is checked like the command itself."""
+    post = "gh pr comment 1 -b 'secret-handle'"
+    for name, cmd in (("quoted $(...)", f'x="$({post})"'),
+                      ("backticks", f"x=`{post}`"),
+                      ("nested $(...)", f'x="$(echo "$({post})")"'),
+                      ("a flag value", f'gh pr view "$({post})"'),
+                      ("stdin from a pipe", f'x="$({FROM_PIPE})"'),
+                      ("after a quoted parenthesis", f"x=\"$(echo ')'; {post})\""),
+                      ("inside bash -c", f"bash -c 'x=\"$(gh pr comment 1 -b secret-handle)\"'")):
+        case(f"denied: gh post in {name}", cmd, 2, gh_setup("hi"))
+    case("denied: private heredoc of a gh post in $(...)",
+         "x=\"$(gh pr comment 1 --body-file - <<'EOF'\nsecret-handle\nEOF\n)\"", 2, gh_setup())
+    for cmd in ('x="$(git push --no-verify origin feat)"',
+                'echo "$(git push --no-verify origin feat)"',
+                "x=`git push --no-verify origin feat`",
+                'x="$(git config core.hooksPath /x)"'):
+        case(f"denied: {cmd}", cmd, 2)
+    case("denied: push in $(...) where the gate is not active", 'x="$(git push origin feat)"', 2,
+         active=False)
+    case("allowed: push in $(...) where the gate is active", 'x="$(git push origin feat 2>&1)"', 0)
+    for cmd in ('x="$(gh pr comment 1 --body-file body.md)"',
+                "x=\"$(gh pr comment 1 --body-file - <<'EOF'\nclean\nEOF\n)\"",
+                "x=\"$(echo ')'; gh pr comment 1 -b hi)\"",
+                'x="$(gh pr view 3 --json title)"', 'x="$(git log -1)"',
+                "git commit -m 'never `git push --no-verify` or $(gh pr comment 1 -b secret-handle)'"):
+        case(f"allowed: {cmd!r}", cmd, 0, gh_setup("hi"))
+
+
+def test_gh_denial_says_what_to_do():
+    """The denials that led to repeated retries name the way that works."""
+    for name, cmd, reason in (
+            ("file not there yet", "echo hi > new.md; gh pr comment 1 --body-file new.md",
+             "before this command runs"),
+            ("path in a variable", "B=.; gh pr comment 1 --body-file $B/body.md",
+             "does not expand shell variables"),
+            ("stdin", FROM_PIPE, "stdin"),
+            ("substitution", 'gh pr comment 1 --body "$(cat body.md)"', "substitution")):
+        err = case(f"denied: {name}", cmd, 2, gh_setup("hi"))
+        check(f"says why and how: {name}",
+              all(t in err for t in (reason, "earlier, separate call", "absolute path")), err)
+
+
 def test_gh_destination():
     case("allowed: skipped origin", "gh pr create -t t -b 'secret-handle'", 0,
          gh_setup(skip=SKIP_ORIGIN))
