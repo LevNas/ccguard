@@ -81,9 +81,9 @@ def git_must(cwd, args, what, limit=20):
 
 # ------------------------------------------------------------------ config
 
-def load_config():
+def _config():
     if not os.path.exists(CONFIG):
-        return [], []
+        return {}
     try:
         with open(CONFIG, encoding="utf-8") as f:
             data = json.load(f)
@@ -91,7 +91,19 @@ def load_config():
         raise Deny(f"{CONFIG} cannot be read ({e.__class__.__name__}). Fix or remove it.") from None
     if not isinstance(data, dict):
         raise Deny(f"{CONFIG} must hold a JSON object.")
-    lists = []
+    return data
+
+
+def gh_wrapper_enabled():
+    """Whether the user asked for the gh wrapper (gh-wrapper/gh)."""
+    value = _config().get("gh_wrapper", False)
+    if not isinstance(value, bool):
+        raise Deny(f"gh_wrapper in {CONFIG} must be true or false.")
+    return value
+
+
+def load_config():
+    data, lists = _config(), []
     for key in ("private_patterns", "skip_remotes"):
         compiled = []
         for i, p in enumerate(data.get(key) or [], 1):

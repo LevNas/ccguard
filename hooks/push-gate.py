@@ -38,6 +38,12 @@ merges and releases (REST, or GraphQL ref and merge mutations) are denied:
 they change a repository the way a push would. `gh pr merge` is left to the
 permission rules (ask).
 
+With "gh_wrapper" on in the config, and proof that the wrapper is the `gh` in
+use in this session (lib/gh_wrapper.py), those checks are the wrapper's
+(gh-wrapper/gh), which sees what the shell expanded. Here is then denied only
+a gh post that would not go through it: gh by its path, PATH or HOME changed,
+or a command that runs it elsewhere (sudo, nix, ssh, a login shell).
+
 `bash -c`, `sh -c` and `eval` strings, and what a command substitution runs,
 are checked like the command itself. The guard is for a cooperating
 agent: it stops mistakes and shortcuts, not a determined attempt to defeat
@@ -56,12 +62,15 @@ import re
 import shlex
 import sys
 from collections import namedtuple
+from itertools import takewhile
+from types import SimpleNamespace
 
 sys.path.insert(0, os.path.join(os.path.dirname(os.path.abspath(__file__)), "lib"))
 
+import gh_wrapper  # noqa: E402
 import git_hooks  # noqa: E402
-from ccguard_content import Deny, git_out, set_budget  # noqa: E402
-from gh_posts import MAX_FILE, check_texts, gh_subcommand, read_post  # noqa: E402
+from ccguard_content import Deny, gh_wrapper_enabled, git_out, set_budget  # noqa: E402
+from gh_posts import MAX_FILE, check_texts, gh_subcommand, read_post, writes  # noqa: E402
 
 GIT_HOOKS = git_hooks.TARGET
 MAX_DEPTH = 3
@@ -88,11 +97,12 @@ CONFIG_ENV = re.compile(r"\b(HOME|XDG_CONFIG_HOME|GIT_CONFIG_GLOBAL|GIT_CONFIG_S
                         r"GIT_CONFIG_NOSYSTEM|GIT_CONFIG_PARAMETERS|GIT_CONFIG_COUNT|"
                         r"GIT_CONFIG_KEY_\d+|GIT_CONFIG_VALUE_\d+)=|"
                         r"(-u\s+|unset\s+)(HOME|XDG_CONFIG_HOME)\b")
-# The config and the plugin have no content to compare with, so commands that mention
-# them are checked as text. The hooks directory is compared with its content before
+# The config, the records of the gh wrapper and the plugin have no content to compare
+# with, so commands that mention them are checked as text. The hooks directory is compared with its content before
 # every command (restore_hooks), so its text check is left only for a command that also
 # pushes.
-TEXT_PROTECTED = re.compile(r"ccguard/push-gate\.json|plugins/cache/[^/\s]+/ccguard/")
+TEXT_PROTECTED = re.compile(r"ccguard/push-gate\.json|plugins/cache/[^/\s]+/ccguard/|"
+                            r"ccguard/gh-wrapper|share/ccguard\b[\s\S]*\bgh-wrapper")
 PROTECTED_PATHS = re.compile(TEXT_PROTECTED.pattern + r"|ccguard/git-hooks")
 # Any sign of the hooks directory, also when reached by `cd` or a variable.
 HOOKS_HINT = re.compile(r"git-hooks|share/ccguard|XDG_DATA_HOME")
@@ -472,6 +482,89 @@ def check_gh(cwd, args, inputs, bodies, stdin_read, assigns, substituted):
     check_texts(post, texts, cwd, assigns.get("GH_REPO"))
 
 
+# ------------------------------------------------------- gh, with the wrapper in force
+
+# in_force: the gh wrapper checks posts in this session, so here only a post that would go
+# around it is denied. left: the command has changed what `gh` means from here on.
+WRAPPER = SimpleNamespace(in_force=False, left=False)
+# Commands that build PATH anew, or run what follows outside this shell's environment.
+ELSEWHERE = SWITCH_USER | {"nix", "nix-shell", "mise", "asdf", "direnv", "devbox", "flox", "ssh",
+                           "docker", "podman", "kubectl", "distrobox", "toolbox", "chroot",
+                           "systemd-run", "tmux", "screen", "at", "batch"}
+DECLARES = {"export", "typeset", "declare", "local", "readonly", "unset"}
+# PATH finds the wrapper (zsh ties the array `path` to it); the others find its config.
+NEEDED = r"(PATH|path|HOME|XDG_CONFIG_HOME)"
+SETS_ENV = re.compile(NEEDED + r"\+?=")
+EMPTIES_ENV = re.compile(r"-|-[A-Za-z0]*i[A-Za-z0]*|--ignore-environment|-P.*|(-u|--unset=)" + NEEDED)
+READS_PROFILE = re.compile(r"-[A-Za-z]*[li][A-Za-z]*|--login")
+AROUND = ("This `gh` post would not go through ccguard's gh wrapper, which checks what it sends: "
+          "gh is named by its path, PATH or HOME is changed, or another command runs it "
+          "elsewhere. Run it as plain `gh`, in a call that leaves PATH and HOME alone.")
+
+
+def goes_around(before):
+    """Whether a `gh` that follows these words in a command may not be the wrapper."""
+    for k, word in enumerate(before):
+        name = name_of(word)
+        if name in ELSEWHERE or SETS_ENV.match(word):
+            return True
+        if name != "env" and word != "command" and name not in SHELLS:
+            continue
+        rest = before[k + 1:]
+        flags = list(takewhile(lambda w: w.startswith("-"), rest))
+        if name == "env":
+            around = (any(EMPTIES_ENV.fullmatch(f) for f in flags)
+                      or any(a == "-u" and re.fullmatch(NEEDED, b) for a, b in zip(rest, rest[1:])))
+        elif name in SHELLS:
+            around = any(READS_PROFILE.fullmatch(f) for f in flags)
+        else:
+            around = any("p" in f for f in flags)
+        if around:
+            return True
+    return False
+
+
+def changes_gh(words, cmd, following):
+    """Whether this command changes which gh the commands after it run. `following`: the
+    text from its end on."""
+    if not cmd:
+        return any(SETS_ENV.match(w) for w in words)
+    name, args = cmd[0], cmd[1:]
+    return bool(SETS_ENV.match(name)
+                or name in DECLARES and any(re.match(NEEDED + r"(\+?=|$)", a) for a in args)
+                or name in {"alias", "hash", "function"} and any(re.match(r"gh(=|$)", a) for a in args)
+                or cmd == ["gh"] and re.match(r"\s*\(", following)  # gh() { ...; }
+                or name_of(name) == "mise" and "activate" in args
+                or name_of(name) == "direnv" and {"hook", "export"} & set(args))
+
+
+def check_around(words, cmd):
+    """With the wrapper in force: deny a gh post that would not go through it."""
+    start = len(words) - len(cmd)
+    for k in range(start, len(words)):
+        # The command itself from here on, or the words of a string another command may run.
+        inner = re.split(r"[\s;&|()`'\"]+", words[k])
+        for run, j in ([words[k].strip("`"), *words[k + 1:k + 3]], None), *(
+                (inner[j:j + 3], j) for j, w in enumerate(inner) if w.endswith("gh")):
+            if name_of(run[0]) != "gh" or not gh_subcommand(run[1:]):
+                continue
+            args = words[k + 1:] if j is None else inner[j + 1:]
+            if writes(args) and (WRAPPER.left or run[0] != "gh" or goes_around(words[:k])):
+                raise Deny(AROUND)
+        if k == start and name_of(cmd[0]) == "gh":
+            return  # what follows is gh's own text
+
+
+def check_inside(text, before, cwd, depth, bodies, same_shell=False):
+    """check() for a string that a shell started by the words `before`, or eval, runs."""
+    left = WRAPPER.left
+    WRAPPER.left = left or goes_around(before)
+    pushes = check(text, cwd, depth + 1, bodies)
+    if not same_shell:
+        WRAPPER.left = left
+    return pushes
+
+
 # --------------------------------------------------------------------- main
 
 def check_raw(command):
@@ -529,8 +622,9 @@ def restore_hooks():
 
 
 def pushes_or_posts(command):
+    """What is denied when it cannot be parsed. A post the wrapper checks is not."""
     return ((GIT.search(command) and re.search(r"\bpush\b", command))
-            or GH_WRAPPED.search(" " + command))
+            or not WRAPPER.in_force and GH_WRAPPED.search(" " + command))
 
 
 def check_substitution(body, cwd, depth, bodies):
@@ -566,6 +660,8 @@ def check(command, cwd, depth=0, outer=()):
         stdin_read = stdin in ("file", "heredoc") or (stdin is None and piped and cat_heredoc)
         cat_heredoc = stdin == "heredoc" and words == ["cat"]  # passes its heredoc on unchanged
         assigns, cmd = command_words(words)
+        if WRAPPER.in_force and changes_gh(words, cmd, plain[end - 1:]):
+            WRAPPER.left = True
         if not cmd:
             continue
         name = name_of(cmd[0])
@@ -582,14 +678,20 @@ def check(command, cwd, depth=0, outer=()):
                 raise Deny("This push overrides HOME or git's config environment, which can "
                            "take the pre-push gate out. Push without the override.")
         elif name == "gh":
-            check_gh(here, cmd[1:], inputs, bodies, stdin_read, assigns, substituted)
+            if WRAPPER.in_force:
+                check_around(words, cmd)
+            else:
+                check_gh(here, cmd[1:], inputs, bodies, stdin_read, assigns, substituted)
         elif name in SHELLS and "-c" in cmd[1:] and depth < MAX_DEPTH:
             k = cmd.index("-c", 1)
             if k + 1 < len(cmd):
-                pushes += check(cmd[k + 1], here, depth + 1, bodies)
+                before = words[:len(words) - len(cmd) + k + 1]
+                pushes += check_inside(cmd[k + 1], before, here, depth, bodies)
         elif name == "eval" and depth < MAX_DEPTH:
-            pushes += check(" ".join(cmd[1:]), here, depth + 1, bodies)
+            pushes += check_inside(" ".join(cmd[1:]), [], here, depth, bodies, same_shell=True)
         else:
+            if WRAPPER.in_force:
+                check_around(words, cmd)
             names = [name_of(w) for w in cmd]
             for k, n in enumerate(names):
                 if n == "git" and "push" in cmd[k + 1:]:
@@ -597,7 +699,8 @@ def check(command, cwd, depth=0, outer=()):
                         raise Deny(f"A push through `{name}` runs without your git config, so "
                                    "the pre-push gate does not run. Push as yourself.")
                     pushes.append(here)
-                if (n == "gh" and gh_subcommand(cmd[k + 1:])) or GH_WRAPPED.search(cmd[k]):
+                if not WRAPPER.in_force and (
+                        (n == "gh" and gh_subcommand(cmd[k + 1:])) or GH_WRAPPED.search(cmd[k])):
                     raise Deny(f"A `gh` post runs inside `{cmd[0]}`, where the gate cannot check "
                                "it. Run it as a plain command of its own.")
     for _, body in waiting:  # after the last command, such as `> "$(...)"` alone
@@ -638,6 +741,10 @@ def main():
     if not relevant(command):
         return 0
     set_budget(25)
+    try:
+        WRAPPER.in_force = gh_wrapper_enabled() and gh_wrapper.in_force(data.get("session_id"))
+    except Deny:  # an invalid config: the text check goes on, and denies a post for it
+        pass
     try:
         pushes = check(command, cwd)
         check_hooks_write(command, pushes)

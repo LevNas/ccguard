@@ -64,6 +64,22 @@ def gh_subcommand(args):
     return None
 
 
+def writes(args):
+    """Whether args post or change something: gh_subcommand(), less a `gh api` that reads."""
+    sub = gh_subcommand(args)
+    if not sub or sub[0] != "api":
+        return bool(sub)
+    for i, a in enumerate(args):
+        name, _, value = a.partition("=")
+        if a[:2] in ("-f", "-F") or name in ("--raw-field", "--field", "--input"):
+            return True
+        if a[:2] == "-X" or name == "--method":
+            method = value or a[2:] if a[:2] == "-X" else value
+            if (method or "".join(args[i + 1:i + 2])).upper() != "GET":
+                return True
+    return False
+
+
 def read_post(args):
     """The Post that args make, or None. Denies what changes a repository like a push."""
     sub = gh_subcommand(args)

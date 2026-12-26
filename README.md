@@ -92,6 +92,28 @@ where the shell would expand it (not inside single quotes), and
 (REST, or GraphQL ref and merge mutations) are denied: they change a repository the way a
 push would. `gh pr merge` is left to your permission rules — put it under `ask`.
 
+**gh posts, checked after the shell — the gh wrapper (opt-in, new in 0.4.0).** The check above
+reads the command text, so it cannot see what the shell makes of it: `-b "$X"`, an unquoted
+heredoc, `--body "$(cat "$F")"` and `--body-file /dev/stdin` go through unchecked
+([#7](https://github.com/LevNas/ccguard/issues/7)), while a harmless `echo "$(gh issue list)"` is
+denied. With `"gh_wrapper": true` in the config below, ccguard puts its own `gh` first on
+`PATH` in Claude's shell at session start. It reads the final arguments, files and stdin,
+applies the same rules, and only then runs your real `gh`, unchanged. Pipes, variables and
+substitutions then work, because there is nothing left to guess.
+
+- **It is used only when it is seen to work.** The wrapper records that it ran in this
+  session. Without that record the command text is checked as above, so the first `gh` after
+  a session starts, resumes or is compacted still follows those rules.
+- **What stays denied by the text** is a post that would not reach the wrapper: `gh` by its
+  path, `PATH` or `HOME` changed in the call, an alias or function named `gh`, or `gh` inside
+  `sudo`, `nix`, `mise`, `ssh`, `docker`, a login shell and the like. Reads are not affected.
+- **A denial comes in the middle of a call.** Commands before the post have already run; the
+  message says so.
+- **Not seen**: a program that posts without `gh` (`curl`), and a script that calls `gh` by its
+  path. It adds about 20 ms to each `gh` call.
+- **Tested on Linux with bash and zsh.** macOS has not been tried. While it is on, Claude's
+  PowerShell tool may not get the variables that session hooks set, this one included.
+
 **Content patterns.** Secret shapes (private keys; GitHub, Anthropic, AWS and Slack tokens;
 raw 1Password item ids in `op://` references) block everywhere. Private identifiers block
 except for destinations you mark as private:
@@ -100,7 +122,8 @@ except for destinations you mark as private:
 // ~/.config/ccguard/push-gate.json  (outside every repository; never commit it)
 {
   "private_patterns": ["<a work handle>", "<a private repository name>"],
-  "skip_remotes": ["github\\.com[:/]<you>/<private-repo>"]
+  "skip_remotes": ["github\\.com[:/]<you>/<private-repo>"],
+  "gh_wrapper": true  // optional; true or false, without this comment
 }
 ```
 
@@ -136,6 +159,7 @@ Via the marketplace:
 bash tests/test_block_ai_attribution.sh
 python3 tests/test_pre_push_gate.py
 python3 tests/test_push_gate.py
+python3 tests/test_gh_wrapper.py
 python3 tests/test_protect_files.py
 ```
 

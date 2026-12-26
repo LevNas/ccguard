@@ -2,6 +2,37 @@
 
 All notable changes to this project will be documented in this file.
 
+## [0.4.0] - 2026-12-26
+
+### Added
+- **gh wrapper (opt-in): gh posts are checked after the shell has expanded them.** With
+  `"gh_wrapper": true` in the config, a `gh` of ccguard's own comes first on `PATH` in Claude's
+  shell. It checks the final arguments, files and stdin of a post, then runs the real `gh`
+  with the same arguments and input. This closes forms 1 to 9 of #7 (an unquoted heredoc, a
+  shell variable, `$(cat "$F")`, `/dev/stdin`, ...) and ends the denials of reads such as
+  `echo "$(gh issue list)"`. Without the setting nothing changes.
+- push-gate leaves gh to the wrapper only in a session where the wrapper has run as `gh`, and
+  then denies only a post that would go around it.
+
+### Changed
+- What a gh post would send is now read by `hooks/lib/gh_posts.py`, shared by both checks.
+
+### Verified
+- With the setting off, 766 git and gh commands from past sessions and 6,000 joined at random,
+  as text: no verdict or message differs from 0.3.2.
+- With the wrapper in force, the 766 commands as text: 40 are no longer denied by the text
+  (each a gh command, left to the wrapper), none is newly denied. Of 1,500 random commands
+  with a bad piece, no `git push --no-verify` is let through.
+- 24 ways to hand a text to a post, run in bash and zsh with a recording fake in place of the
+  real gh: a private value never reaches it, a clean text does.
+
+### Known
+- Forms 10 to 17 of #7 are as before.
+- Not recognized as posts, by either check: options before the action
+  (`gh -R <repo> pr comment`), aliases such as `gh gist new`, and the files of
+  `gh pr create --template`.
+- Not tried on macOS, or with Claude's PowerShell tool.
+
 ## [0.3.2] - 2026-12-26
 
 ### Fixed
