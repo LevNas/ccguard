@@ -104,10 +104,13 @@ substitutions then work, because there is nothing left to guess.
 - **It is used only when it is seen to work.** The wrapper records that it ran in this
   session. Without that record the command text is checked as above, so the first `gh` after
   a session starts, resumes or is compacted still follows those rules.
-- **What stays denied by the text** is a post that would not reach the wrapper: `gh` by its
-  path, `PATH` or `HOME` changed in the call, an alias or function named `gh`, or `gh` inside
-  `sudo`, `nix`, `mise`, `ssh`, `docker`, a login shell and the like. Reads pass; a
-  `gh api graphql` query counts as a post there.
+- **The text check goes on, and gives way only where the wrapper surely looks.** What it can
+  read is denied as before: a private value or a repository change in plain sight. What it
+  cannot read is left to the wrapper when `gh` is a plain command, or runs inside `xargs`,
+  `timeout`, `nice`, `bash -c` or a substitution. Any other way to run it (`sudo`, `nix`,
+  `ssh`, a login shell, a command ccguard does not know) is judged as without the wrapper, and
+  so is every `gh` in a call that mentions `PATH`, `HOME`, `source`, `alias` or the like. A post
+  by the path of `gh` is denied.
 - **A denial comes in the middle of a call.** Commands before the post have already run; the
   message says so.
 - **Not seen**: a program that posts without `gh` (`curl`), and a script that calls `gh` by its

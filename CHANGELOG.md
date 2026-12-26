@@ -11,8 +11,9 @@ All notable changes to this project will be documented in this file.
   with the same arguments and input. This closes forms 1 to 9 of #7 (an unquoted heredoc, a
   shell variable, `$(cat "$F")`, `/dev/stdin`, ...) and ends the denials of reads such as
   `echo "$(gh issue list)"`. Without the setting nothing changes.
-- push-gate leaves gh to the wrapper only in a session where the wrapper has run as `gh`, and
-  then denies only a post that would go around it.
+- In a session where the wrapper has run as `gh`, push-gate leaves to it what the text does not
+  show, for a `gh` that surely is the wrapper: a plain command, or one inside `xargs`,
+  `timeout`, `nice`, `bash -c` or a substitution. Everything else is judged as before.
 
 ### Changed
 - What a gh post would send is now read by `hooks/lib/gh_posts.py`, shared by both checks.
@@ -20,9 +21,10 @@ All notable changes to this project will be documented in this file.
 ### Verified
 - With the setting off, 766 git and gh commands from past sessions and 6,000 joined at random,
   as text: no verdict or message differs from 0.3.2.
-- With the wrapper in force, the 766 commands as text: 40 are no longer denied by the text
-  (each a gh command, left to the wrapper), none is newly denied. Of 1,500 random commands
-  with a bad piece, no `git push --no-verify` is let through.
+- With the wrapper in force, the 766 commands as text: 37 are no longer denied, each because
+  the text could not be read; none is newly denied. Of 1,500 random commands with a bad piece,
+  no private value in plain sight and no `git push --no-verify` is let through.
+- The 25 forms push-gate leaves to the wrapper, run in bash and zsh: the wrapper checks each.
 - 24 ways to hand a text to a post, run in bash and zsh with a recording fake in place of the
   real gh: a private value never reaches it, a clean text does.
 
@@ -30,7 +32,10 @@ All notable changes to this project will be documented in this file.
 - Forms 10 to 17 of #7 are as before.
 - Not checked, by either check: options before the action (`gh -R <repo> pr comment`),
   aliases such as `gh gist new`, short options joined into one word (`gh pr create -dF
-  <file>`), and the files of `gh pr create --template`.
+  <file>`), the files of `gh pr create --template`, and `gh` by its path inside a string that
+  is not a plain `bash -c '...'`.
+- A call that changes `PATH` or the like is judged as without the wrapper, so forms 1 to 9 of
+  #7 stay open there.
 - Not tried on macOS, or with Claude's PowerShell tool.
 
 ## [0.3.2] - 2026-12-26

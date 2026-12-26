@@ -16,6 +16,8 @@ import sys
 import tempfile
 import time
 
+from test_push_gate import PLAIN
+
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 WRAPPER_DIR = os.path.join(ROOT, "hooks", "gh-wrapper")
 WRAPPER = os.path.join(WRAPPER_DIR, "gh")
@@ -62,7 +64,8 @@ class Env:
         for d in (self.bin, self.work, self.data, os.path.join(self.config, "ccguard")):
             os.makedirs(d)
         self.fake(self.bin)
-        for tool in ("cat", "printf", "bash", "zsh", "git", "python3", "env", "xargs", "sleep"):
+        for tool in ("cat", "printf", "bash", "zsh", "git", "python3", "env", "xargs", "sleep", "sh", "timeout", "nice",
+                     "nohup", "seq"):
             if shutil.which(tool):
                 os.symlink(os.path.realpath(shutil.which(tool)), os.path.join(self.bin, tool))
         self.set_config(gh_wrapper=enabled)
@@ -168,6 +171,17 @@ def test_posts_are_checked_as_the_shell_expanded_them(e):
                     or "new.md" in text_of(c)]
             check(f"{shell[0]}: allowed: {name}", len(calls) == 1 and len(seen) == 1,
                   (proc.returncode, proc.stderr, calls))
+
+
+@in_env
+def test_forms_push_gate_leaves_to_the_wrapper(e):
+    """What push-gate.py calls surely run by the wrapper is, in a real shell."""
+    e.write("body.md", "secret-handle")
+    for shell in SHELLS:
+        for form in PLAIN:
+            proc, calls = e.run(form.format("gh pr comment 1 --body-file body.md"), shell)
+            check(f"{shell[0]}: denied by the wrapper: {form}",
+                  not calls and "BLOCKED (ccguard gh wrapper)" in proc.stderr, (proc.stderr, calls))
 
 
 @in_env

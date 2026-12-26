@@ -771,21 +771,87 @@ def wrapped(session="s-1", wrapper=WRAPPER, **config):
 
 
 POST = "gh pr comment 1 -b secret-handle"
+UNREAD = "gh pr comment 1 --body-file new.md"  # denied without the wrapper: no such file yet
 READ = "gh api users/octocat/keys --jq length"
+# Ways to run a command that surely keep the wrapper as its gh.
+PLAIN = ("{}", "X=1 {}", "env X=1 {}", "command {}", "time {}", "timeout 9 {}", "timeout -k 5 9s {}",
+         "nohup {}", "nice -n 5 {}", "echo 1 | xargs {}", "seq 3 | xargs -r -n 1 -P 2 {}",
+         "env X=1 timeout 9 {}", "bash -c '{}'", "bash -ec '{}'", "bash -euo pipefail -c '{}'",
+         "bash --norc -c '{}'", "zsh -fc '{}'", "timeout 9 bash -c '{}'", "echo 1 | xargs sh -c '{}'",
+         "timeout 9 bash -c \"bash -ec '{}'\"", 'x="$({})"', 'echo "$({})"', "for i in 1 2; do {}; done",
+         "cd . && {}", "bash -c 'cd . && {}'")
+# Ways that change what gh is, or may.
+AROUND = ("PATH=/usr/bin; {}", "PATH=/usr/bin {}", "env PATH=/usr/bin {}", "PATH+=:/x; {}",
+          "export A=1 PATH=/usr/bin; {}", "unset PATH; {}", "typeset -x PATH=/usr/bin\n{}",
+          "path=(/usr/bin $path); {}", "path+=/x; {}", "HOME=/x {}", "export XDG_CONFIG_HOME=/x; {}",
+          "read PATH < f; {}", "printf -v PATH /usr/bin; {}", "for PATH in /usr/bin; do {}; done",
+          "env -i {}", "env - {}", "env --ignore-environment X=1 {}", "env -u PATH {}", "env -C /tmp -i {}",
+          "env -u X -i {}", "env -uLESS -i {}", "env -vu PATH {}", "env --unset PATH {}",
+          "env --unset=HOME {}", "command -p {}", "/usr/bin/{}", "./{}", "gh() {{ /usr/bin/true; }}; {}",
+          "function gh {{ /usr/bin/true; }}; {}", "alias gh=/usr/bin/gh; {}", "hash -p /usr/bin/gh gh; {}",
+          ". ./env.sh; {}", "source env.sh && {}", "X=1 . ./env.sh; {}", "sudo {}", "ssh host {}",
+          "firejail {}", "flatpak-spawn --host {}", "setpriv --reset-env {}", "nix shell nixpkgs#gh -c {}",
+          "mise exec -- {}", "direnv exec . {}", "docker run --rm image {}", "systemd-run --user {}",
+          "tmux new-window {}", "unknown-command {}")
+SHELLS_AROUND = ("bash -lc '{}'", "bash -l -c '{}'", "zsh -i -c '{}'", "bash --login -c '{}'",
+                 "bash -o errexit -l -c '{}'", "bash --rcfile /x -i -c '{}'", "bash --rcfile=/x -ic '{}'",
+                 "bash -eo pipefail -lc '{}'", "zsh -o login -c '{}'",
+                 "BASH_ENV=/x bash -c '{}'", "ZDOTDIR=/x zsh -c '{}'", "nix-shell -p gh --run '{}'",
+                 "ssh host '{}'", "watch '{}'", "sudo bash -c '{}'", 'eval "$(mise activate bash)"; {}')
 
 
-def test_wrapper_checks_gh():
-    """gh as PATH finds it is left to the wrapper, whatever the text looks like."""
-    for cmd in (POST, "cat body.md | gh pr comment 1 --body-file -", "gh pr comment 1 -F new.md",
+def test_wrapper_sees_what_the_text_does_not_show():
+    for form in PLAIN:
+        case(f"denied without the wrapper: {form}", form.format(UNREAD), 2, gh_setup())
+        case(f"left to the wrapper: {form}", form.format(UNREAD), 0, wrapped())
+    for cmd in ("cat body.md | gh pr comment 1 --body-file -", 'gh pr comment 1 -b "$(cat body.md)"',
+                "cat body.md | gh api repos/o/r/issues --input -", 'gh pr comment 1 -F "$F"',
                 'F=body.md; gh pr comment 1 --body "$(cat "$F")"', f'echo "keys: $({READ})"',
-                f'[ "$({READ})" = 9 ]', 'echo "$(gh issue list)"', f"echo 1 | xargs {POST}",
-                f"timeout 9 {POST}", f"X=1 {POST}", f"command {POST}", f"env X=1 {POST}",
-                f"bash -c '{POST}'", f"zsh -fc '{POST}'", f"eval '{POST}'", f'x="$({POST})"',
-                f"for i in 1 2; do {POST}; done", "gh pr comment 1 -b \"it's $(date) # don't",
-                "echo 'then run gh pr create'", f"FOO=/x/PATH {POST}",
-                "gh pr comment 1 -b 'see /usr/bin/gh pr create'",
-                "gh pr comment 1 -b 'export PATH=/x; env -i gh pr comment; sudo gh pr merge'"):
+                f'[ "$({READ})" = 9 ]', 'echo "$(gh issue list)"', 'echo "`gh issue list`"',
+                "timeout 9 bash -c 'gh pr view 1'", "echo 1 | xargs gh api -X GET search/issues -f q=x",
+                'cat "$HOME/x" | gh pr comment 1 -F -', "gh api x --jq '.[].path' | gh pr comment 1 -F -"):
         case(f"left to the wrapper: {cmd!r}", cmd, 0, wrapped())
+
+
+def test_wrapper_does_not_loosen_what_the_text_shows():
+    """A private value or a change to a repository in plain sight is denied as before."""
+    for form in PLAIN:
+        case(f"denied: a private value: {form}", form.format(POST), 2, wrapped())
+        case(f"denied: a release: {form}", form.format("gh release create v1"), 2, wrapped())
+
+
+def test_wrapper_only_where_it_is_surely_used():
+    """Everything not known to keep the wrapper is judged as without it."""
+    for form in AROUND + SHELLS_AROUND:
+        case(f"denied: {form}", form.format(UNREAD), 2, wrapped())
+    for outer in ("bash -c '{}'", "bash -ec '{}'", "timeout 9 bash -c '{}'", "echo 1 | xargs sh -c '{}'",
+                  'x="$({})"'):
+        for form in AROUND:
+            if form.endswith("/{}") and outer not in ("bash -c '{}'", 'x="$({})"'):
+                continue  # not seen without the wrapper either
+            cmd = outer.format(form.format(UNREAD))
+            case(f"denied: {cmd!r}", cmd, 2, wrapped())
+    for tail in ("curl -X GET http://x", "gh api -X GET user"):
+        for form in ("sudo {}", "timeout 9 bash -c 'sudo {}'", "bash -ec 'PATH=/x; {}'"):
+            cmd = form.replace("{}", f"gh api repos/o/r/issues -F body=@new.md; {tail}")
+            case(f"denied: {cmd!r}", cmd, 2, wrapped())
+    case("denied: a post printed into a shell", f"echo 'PATH=/x {UNREAD}' | sh", 2, wrapped())
+    case("denied: a post as an argument of a shell", f"xargs sh -c 'sh -c \"$1\"' _ '{UNREAD}'", 2, wrapped())
+    case("denied: not parsed", "echo $'don\\'t'\n" + POST, 2, wrapped())
+
+
+def test_wrapper_sees_is_restored():
+    case("left to the wrapper: after a login shell", f"bash -l -c true; {UNREAD}", 0, wrapped())
+
+
+def test_wrapper_named_by_its_path():
+    for form in ("/usr/bin/{}", "./{}", "env -i {}", "bash -c '/usr/bin/{}'"):
+        for post in ("gh pr comment 1 -b clean", "gh pr comment 1 -b $X", "gh api repos/o/r/labels/x -X DELETE"):
+            err = case(f"denied: {form}: {post}", form.format(post), 2, wrapped())
+            check(f"  and says how: {form}", "as plain `gh`" in err, err)
+        for read in ("gh pr view 1", READ, "gh api -X GET search/issues -f q=x"):
+            case(f"allowed: {form}: {read}", form.format(read), 0, wrapped())
+    case("denied: a method given twice", "/usr/bin/gh api -X GET -X POST repos/o/r/issues -f title=x", 2, wrapped())
 
 
 def test_wrapper_not_in_force():
@@ -799,98 +865,6 @@ def test_wrapper_not_in_force():
         case(f"text check, {name}: a private value", POST, 2, setup)
         case(f"text check, {name}: a pipe", "cat body.md | gh pr comment 1 --body-file -", 2, setup)
         case(f"text check, {name}: a read alone passes", "gh pr view 1", 0, setup)
-
-
-AROUND = {
-    "gh by its path": "/usr/bin/{}",
-    "gh by a relative path": "./{}",
-    "command -p": "command -p {}",
-    "env -i": "env -i {}",
-    "env -": "env - {}",
-    "env --ignore-environment": "env --ignore-environment X=1 {}",
-    "env -u PATH": "env -u PATH {}",
-    "PATH for the command": "PATH=/usr/bin {}",
-    "PATH through env": "env PATH=/usr/bin {}",
-    "PATH set before": "PATH=/usr/bin:$PATH; {}",
-    "PATH exported before": "export PATH=/usr/bin:$PATH && {}",
-    "PATH added to": "PATH+=:/x; {}",
-    "PATH unset": "unset PATH; {}",
-    "PATH declared": "typeset -x PATH=/usr/bin\n{}",
-    "zsh's path array": "path=(/usr/bin $path); {}",
-    "another HOME, so another config": "HOME=/x {}",
-    "another config folder": "env XDG_CONFIG_HOME=/x {}",
-    "another config folder set before": "export XDG_CONFIG_HOME=/x; {}",
-    "env -u HOME": "env -u HOME {}",
-    "an alias": "alias gh=/usr/bin/gh; {}",
-    "a function": "gh() {{ /usr/bin/true; }}; {}",
-    "a function by keyword": "function gh {{ /usr/bin/true; }}; {}",
-    "a hashed path": "hash -p /usr/bin/gh gh; {}",
-    "sudo": "sudo {}",
-    "a login shell": "bash -lc '{}'",
-    "an interactive shell": "zsh -i -c '{}'",
-    "a login shell by its long name": "bash --login -c '{}'",
-    "nix": "nix shell nixpkgs#gh -c {}",
-    "nix-shell": "nix-shell -p gh --run '{}'",
-    "mise": "mise exec -- {}",
-    "mise activated before": 'eval "$(mise activate bash)"; {}',
-    "direnv": "direnv exec . {}",
-    "ssh": "ssh host '{}'",
-    "docker": "docker run --rm image {}",
-    "tmux": "tmux new-window '{}'",
-    "systemd-run": "systemd-run --user {}",
-    "nested: PATH set before a substitution": 'PATH=/usr/bin; echo "$({})"',
-    "nested: a path in a substitution": 'echo "$(/usr/bin/{})"',
-    "nested: a path in bash -c": "bash -c '/usr/bin/{}'",
-    "nested: PATH set in bash -c": "bash -c 'PATH=/usr/bin; {}'",
-}
-
-
-def test_ways_around_the_wrapper():
-    for name, form in AROUND.items():
-        for post in ("gh pr comment 1 -b clean", "gh api repos/o/r/issues -f title=x",
-                     "gh api -X DELETE repos/o/r/labels/x"):
-            err = case(f"denied: {name}: {post[:24]}", form.format(post), 2, wrapped())
-            check(f"  and says how: {name}", "as plain `gh`" in err, err)
-        for read in ("gh pr view 1", READ):
-            case(f"allowed: {name}: {read[:12]}", form.format(read), 0, wrapped())
-
-
-CARRIERS = ("{}", "bash -c '{}'", "bash -ec '{}'", "bash -euo pipefail -c '{}'", "timeout 9 bash -c '{}'",
-            "echo 1 | xargs sh -c '{}'", 'x="$({})"', "timeout 9 bash -c \"bash -ec '{}'\"", "watch '{}'")
-CHANGES = ("PATH=/usr/bin; {}", "PATH=/usr/bin {}", "export A=1 PATH=/usr/bin; {}", "unset PATH; {}",
-           "HOME=/x {}", "sudo {}", "env -i {}", "env -C /tmp -i {}", "env -u X -i {}",
-           "env --unset PATH {}", "env --unset=HOME {}", "command -p {}", "/usr/bin/{}",
-           "gh() {{ /usr/bin/true; }}; {}", "alias gh=/usr/bin/gh; {}", "hash -p /usr/bin/gh gh; {}",
-           "ssh host {}")
-
-
-def test_ways_around_in_every_carrier():
-    """What changes gh counts wherever it is written, inside a string or before it."""
-    for carrier in CARRIERS:
-        case(f"left to the wrapper: {carrier}", carrier.format(POST), 0, wrapped())
-        for change in CHANGES:
-            cmd = carrier.format(change.format(POST))
-            case(f"denied: {cmd!r}", cmd, 2, wrapped())
-    for shell in ("bash -o errexit -l -c", "bash --rcfile /x -i -c", "bash -eo pipefail -lc",
-                  "zsh -o login -c", "timeout 9 bash -o errexit -l -c"):
-        case(f"denied: {shell}", f"{shell} '{POST}'", 2, wrapped())
-    for cmd in (f"bash -o errexit -c '{POST}'", f"env -C /tmp -u X {POST}", f"env X=1 timeout 9 {POST}",
-                f"bash -c 'gh pr view 1 | grep -i x; {POST}'", f"bash -ec '{POST}; sudo true'",
-                "echo 'see /usr/bin/gh pr create'",
-                "grep -rn '/usr/bin/gh pr comment' docs", "sudo gh api -X GET search/issues -f q=x",
-                "sudo gh api --method=GET search/issues -f q=x"):
-        case(f"allowed: {cmd!r}", cmd, 0, wrapped())
-    case("denied: a method given twice", "sudo gh api -X GET -X POST repos/o/r/issues -f title=x", 2, wrapped())
-
-
-def test_ways_around_that_cannot_be_parsed():
-    """The quote comes first, so that nothing after it is read as a command."""
-    odd = "echo $'don\\'t'\n"
-    case("denied without the wrapper: not parsed", odd + POST, 2, gh_setup())
-    case("left to the wrapper: not parsed", odd + POST, 0, wrapped())
-    for change in CHANGES:
-        case(f"denied, not parsed: {change}", odd + change.format(POST), 2, wrapped())
-    case("allowed, not parsed: a read", odd + "/usr/bin/gh pr view 1", 0, wrapped())
 
 
 def test_wrapper_setting_must_be_a_boolean():
@@ -909,7 +883,7 @@ def test_wrapper_record_is_the_users():
 
 def test_wrapper_long_command():
     """The time grows with the length, not with its square: the hook has 30 seconds."""
-    for name, cmd in (("a string", "python3 -c '" + "word gh pr " * 20000 + "view'"),
+    for name, cmd in (("a string", "timeout 9 bash -c 'echo " + "word gh pr " * 20000 + "view'"),
                       ("arguments", "echo " + "word gh pr " * 20000 + "view")):
         start = time.monotonic()
         case(f"long: {name}", cmd, 0, wrapped())
@@ -917,7 +891,7 @@ def test_wrapper_long_command():
 
 
 def test_wrapper_leaves_git_checks_alone():
-    for cmd in ("git push --no-verify origin feat", f"{POST}; git push --no-verify origin feat",
+    for cmd in ("git push --no-verify origin feat", f"{UNREAD}; git push --no-verify origin feat",
                 'x="$(gh pr view 1; git push --no-verify origin feat)"',
                 "xargs gh pr view; git config core.hooksPath /x", "sudo git push origin feat",
                 "CLAUDECODE= git push origin feat", "git push origin feat; echo \"it's",
