@@ -78,18 +78,18 @@ def files_of(post, args):
     return post.files
 
 
-def read_all(stream, path, group):
+def read_all(stream, group):
     data = stream.read(MAX_FILE + 1)
     if len(data) > MAX_FILE:
-        raise Deny(f"`{path}` is too large to check before `gh {group}` posts it.")
+        raise Deny(f"A file is too large to check before `gh {group}` posts it.")
     return data
 
 
-def read_fd(fd, path, group):
+def read_fd(fd, group):
     """What the descriptor holds. It is replaced by a copy, for gh to read the same again."""
     import tempfile
     with open(fd, "rb", closefd=False) as f:
-        data = read_all(f, path, group)
+        data = read_all(f, group)
     copy = tempfile.TemporaryFile()
     copy.write(data)
     copy.flush()
@@ -104,14 +104,16 @@ def read_file(path, group):
     fd = 0 if path in ("-", "/dev/stdin") else int(m.group(1)) if m else None
     try:
         if fd is not None:
-            data = read_fd(fd, path, group)
+            data = read_fd(fd, group)
         elif not os.path.isfile(path):  # a named pipe could be read only once
             raise OSError
         else:
             with open(path, "rb") as f:
-                data = read_all(f, path, group)
+                data = read_all(f, group)
     except OSError:
-        raise Deny(f"Cannot read `{path}`, which `gh {group}` would post.") from None
+        # The path is not shown: given by mistake, it may be the text itself.
+        raise Deny(f"Cannot read a file that `gh {group}` would post. Check the paths in its "
+                   "arguments.") from None
     return data.decode("utf-8", errors="replace")
 
 

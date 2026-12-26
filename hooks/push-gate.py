@@ -10,7 +10,7 @@ gate runs:
   core.hooksPath (reading it is fine), clearing CLAUDECODE (the gate acts
   only when it is 1) or the environment around git, overriding HOME /
   XDG_CONFIG_HOME / GIT_CONFIG_* around a push, `git send-pack`, a push
-  through sudo, and writes to the ccguard config or plugin;
+  through sudo, and writes to the ccguard config, plugin or gh wrapper records;
 - before every Bash command, rewrites the ccguard git hooks where they
   differ from this version's text (lib/git_hooks.py), and denies that one
   command unless the only difference was the gate path in pre-push or the
@@ -100,9 +100,9 @@ CONFIG_ENV = re.compile(r"\b(HOME|XDG_CONFIG_HOME|GIT_CONFIG_GLOBAL|GIT_CONFIG_S
                         r"GIT_CONFIG_KEY_\d+|GIT_CONFIG_VALUE_\d+)=|"
                         r"(-u\s+|unset\s+)(HOME|XDG_CONFIG_HOME)\b")
 # The config, the records of the gh wrapper and the plugin have no content to compare
-# with, so commands that mention them are checked as text. The hooks directory is compared with its content before
-# every command (restore_hooks), so its text check is left only for a command that also
-# pushes.
+# with, so commands that mention them are checked as text. The hooks directory is compared
+# with its content before every command (restore_hooks), so its text check is left only for
+# a command that also pushes.
 TEXT_PROTECTED = re.compile(r"ccguard/push-gate\.json|plugins/cache/[^/\s]+/ccguard/|"
                             r"ccguard/gh-wrapper|share/ccguard\b[\s\S]*\bgh-wrapper")
 PROTECTED_PATHS = re.compile(TEXT_PROTECTED.pattern + r"|ccguard/git-hooks")

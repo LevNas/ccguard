@@ -871,6 +871,16 @@ def test_wrapper_named_by_its_path():
     case("denied: a method given twice", "/usr/bin/gh api -X GET -X POST repos/o/r/issues -f title=x", 2, wrapped())
 
 
+def test_pr_review_comment_takes_no_value():
+    """`--comment` holds the text in `gh pr close`, but is only a mark in `gh pr review`."""
+    for cmd in ("gh pr review 1 --comment -b secret-handle", "gh pr review 1 -c -b secret-handle",
+                "gh pr review -c 1 --body=secret-handle", "gh pr review 1 --comment --body-file body.md",
+                "gh pr review 1 -c -F body.md", "gh pr close 1 -c secret-handle"):
+        for name, setup in (("", gh_setup("secret-handle")), (", wrapper in force", wrapped())):
+            case(f"denied: {cmd}{name}", cmd, 2, setup)
+        case(f"allowed: clean: {cmd}", cmd.replace("secret-handle", "hi"), 0, gh_setup("other-handle"))
+
+
 def test_wrapper_not_in_force():
     """Without proof that the wrapper is the gh in use, the text is checked as before."""
     for name, setup in (("no record", gh_setup("secret-handle")),

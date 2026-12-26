@@ -64,8 +64,8 @@ resolutions of merge commits.
 **Keeping the gate in force — PreToolUse.** ccguard denies `--no-verify` on a git command,
 writing `core.hooksPath` (reading it is fine), clearing `CLAUDECODE` or the environment
 around git, overriding `HOME`, `XDG_CONFIG_HOME` or `GIT_CONFIG_*` around a push, a push
-through `sudo`, `git send-pack`, and writes to ccguard's config or plugin files (from Bash,
-and from the Edit/Write tools via `protect-files.py`). `bash -c`, `sh -c` and `eval` strings,
+through `sudo`, `git send-pack`, and writes to ccguard's config or plugin files or to the
+records of its gh wrapper (from Bash, and from the Edit/Write tools via `protect-files.py`). `bash -c`, `sh -c` and `eval` strings,
 and what `$(...)` and backticks run, are checked like the command itself.
 
 The hooks directory is checked by its content instead of by command text: before every Bash
@@ -109,13 +109,14 @@ substitutions then work, because there is nothing left to guess.
   cannot read is left to the wrapper when `gh` is a plain command, or runs inside `xargs`,
   `timeout`, `nice`, `bash -c` or a substitution. Any other way to run it (`sudo`, `nix`,
   `ssh`, a login shell, a command ccguard does not know) is judged as without the wrapper, and
-  so is every `gh` in a call that mentions `PATH` or `HOME`, or runs anything not known to leave
-  the shell as it is: `source`, `alias`, `conda activate`, a function of your own. A post by the
+  so is every `gh` in a call that may set `PATH` or `HOME` (using `$HOME` is fine), or runs
+  anything not known to leave the shell as it is: `source`, `alias`, `conda activate`, a function of your own. A post by the
   path of `gh` is denied.
 - **A denial comes in the middle of a call.** Commands before the post have already run; the
   message says so.
 - **Not seen**: a program that posts without `gh` (`curl`), and a script that calls `gh` by its
-  path. It adds about 20 ms to each `gh` call.
+  path. Do not switch it on if your shell profile makes `gh` an alias or a function that runs
+  another `gh`: that goes around the wrapper, and ccguard cannot tell. It adds about 20 ms to each `gh` call.
 - **Tested on Linux with bash and zsh.** macOS has not been tried. While it is on, Claude's
   PowerShell tool may not get the variables that session hooks set, this one included.
 

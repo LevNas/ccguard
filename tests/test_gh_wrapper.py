@@ -174,11 +174,32 @@ def test_posts_are_checked_as_the_shell_expanded_them(e):
 
 
 @in_env
+def test_pr_review_comment_takes_no_value(e):
+    e.write("body.md", "secret-handle")
+    for args in ("--comment --body-file body.md", '-c -b "$(cat body.md)"'):
+        proc, calls = e.run(f"gh pr review 1 {args}", SHELLS[0])
+        check(f"denied: gh pr review {args}", not calls and "BLOCKED (ccguard" in proc.stderr,
+              (proc.stderr, calls))
+
+
+@in_env
+def test_denial_does_not_show_what_was_given_as_a_path(e):
+    """A text passed by mistake where a path belongs must not end up in the transcript."""
+    e.write("body.md", "secret-handle")
+    for args in ('issue create -t x -F "$(cat body.md)"', 'gist create "$(cat body.md)"'):
+        proc, calls = e.run(f"gh {args}", SHELLS[0])
+        check(f"denied without the text: gh {args}", not calls and "Cannot read" in proc.stderr
+              and "secret-handle" not in proc.stderr, (proc.stderr, calls))
+
+
+@in_env
 def test_forms_push_gate_leaves_to_the_wrapper(e):
     """What push-gate.py calls surely run by the wrapper is, in a real shell."""
     e.write("body.md", "secret-handle")
     for shell in SHELLS:
         for form in PLAIN:
+            if "zsh " in form and not shutil.which("zsh"):
+                continue
             proc, calls = e.run(form.format("gh pr comment 1 --body-file body.md"), shell)
             check(f"{shell[0]}: denied by the wrapper: {form}",
                   not calls and "BLOCKED (ccguard gh wrapper)" in proc.stderr, (proc.stderr, calls))
