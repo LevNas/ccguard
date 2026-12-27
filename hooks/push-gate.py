@@ -10,7 +10,7 @@ gate runs:
   core.hooksPath (reading it is fine), clearing CLAUDECODE (the gate acts
   only when it is 1) or the environment around git, overriding HOME /
   XDG_CONFIG_HOME / GIT_CONFIG_* around a push, `git send-pack`, a push
-  through sudo, and writes to the ccguard config or plugin;
+  through sudo, and writes to the ccguard config, plugin or gh wrapper records;
 - before every Bash command, rewrites the ccguard git hooks where they
   differ from this version's text (lib/git_hooks.py), and denies that one
   command unless the only difference was the gate path in pre-push or the
@@ -38,6 +38,15 @@ merges and releases (REST, or GraphQL ref and merge mutations) are denied:
 they change a repository the way a push would. `gh pr merge` is left to the
 permission rules (ask).
 
+With "gh_wrapper" on in the config, and proof that the wrapper is the `gh` in
+use in this session (lib/gh_wrapper.py), text that cannot be read here is left
+to the wrapper (gh-wrapper/gh), which sees what the shell expanded. That holds
+only for a gh that surely is the wrapper: a plain command, or one inside
+xargs, timeout, nice or `bash -c`, in a command that shows no sign of changing
+PATH or the like and runs only commands known not to. Anything else is checked
+as without the wrapper. A post by gh's path, or with env options, is denied,
+since it would go around it.
+
 `bash -c`, `sh -c` and `eval` strings, and what a command substitution runs,
 are checked like the command itself. The guard is for a cooperating
 agent: it stops mistakes and shortcuts, not a determined attempt to defeat
@@ -56,14 +65,16 @@ import re
 import shlex
 import sys
 from collections import namedtuple
+from types import SimpleNamespace
 
 sys.path.insert(0, os.path.join(os.path.dirname(os.path.abspath(__file__)), "lib"))
 
+import gh_wrapper  # noqa: E402
 import git_hooks  # noqa: E402
-from ccguard_content import Deny, content_patterns, first_hit, git_out, set_budget  # noqa: E402
+from ccguard_content import Deny, gh_wrapper_enabled, git_out, set_budget  # noqa: E402
+from gh_posts import MAX_FILE, check_texts, gh_subcommand, read_post, writes  # noqa: E402
 
 GIT_HOOKS = git_hooks.TARGET
-MAX_FILE = 20 << 20
 MAX_DEPTH = 3
 
 PUNCT = ";&|<>()\n"
@@ -88,11 +99,12 @@ CONFIG_ENV = re.compile(r"\b(HOME|XDG_CONFIG_HOME|GIT_CONFIG_GLOBAL|GIT_CONFIG_S
                         r"GIT_CONFIG_NOSYSTEM|GIT_CONFIG_PARAMETERS|GIT_CONFIG_COUNT|"
                         r"GIT_CONFIG_KEY_\d+|GIT_CONFIG_VALUE_\d+)=|"
                         r"(-u\s+|unset\s+)(HOME|XDG_CONFIG_HOME)\b")
-# The config and the plugin have no content to compare with, so commands that mention
-# them are checked as text. The hooks directory is compared with its content before
-# every command (restore_hooks), so its text check is left only for a command that also
-# pushes.
-TEXT_PROTECTED = re.compile(r"ccguard/push-gate\.json|plugins/cache/[^/\s]+/ccguard/")
+# The config, the records of the gh wrapper and the plugin have no content to compare
+# with, so commands that mention them are checked as text. The hooks directory is compared
+# with its content before every command (restore_hooks), so its text check is left only for
+# a command that also pushes.
+TEXT_PROTECTED = re.compile(r"ccguard/push-gate\.json|plugins/cache/[^/\s]+/ccguard/|"
+                            r"ccguard/gh-wrapper|share/ccguard\b[\s\S]*\bgh-wrapper")
 PROTECTED_PATHS = re.compile(TEXT_PROTECTED.pattern + r"|ccguard/git-hooks")
 # Any sign of the hooks directory, also when reached by `cd` or a variable.
 HOOKS_HINT = re.compile(r"git-hooks|share/ccguard|XDG_DATA_HOME")
@@ -431,127 +443,127 @@ def check_gate_active(dirs):
 
 # ----------------------------------------------------------------------- gh
 
-GH_TEXT = {"pr": {"create", "edit", "comment", "review", "close", "merge", "reopen"},
-           "issue": {"create", "edit", "comment", "close", "reopen"},
-           "release": {"create", "edit"},
-           "gist": {"create", "edit"},
-           "repo": {"create", "edit", "sync"},
-           "label": {"create", "edit"},
-           "variable": {"set"},
-           "project": {"create", "edit", "item-create", "item-edit"},
-           "alias": {"set", "import"},
-           "api": None}
-TEXT_FLAGS = {"pr": {"-t", "--title", "-b", "--body", "-c", "--comment", "--subject"},
-              "issue": {"-t", "--title", "-b", "--body", "-c", "--comment"},
-              "release": {"-t", "--title", "-n", "--notes"},
-              "gist": {"-d", "--desc"},
-              "repo": {"-d", "--description", "-h", "--homepage"},
-              "label": {"-d", "--description"},
-              "variable": {"-b", "--body"},
-              "project": {"--title", "--body", "-d", "--description", "--readme"},
-              "alias": set(),
-              "api": set()}
 HOW_TO_POST = ("Write the text to a file in an earlier, separate call, then pass its absolute "
                "path written out, without a variable.")
-FILE_FLAGS = {"--body-file", "--notes-file", "--input"}
-VALUE_FLAGS = {"-R", "--repo", "-B", "--base", "-H", "--head", "--header", "-l", "--label",
-               "-a", "--assignee", "-r", "--reviewer", "-m", "--milestone", "-p", "--project",
-               "-T", "--template", "-X", "--method", "-q", "--jq", "-t", "--hostname", "--cache",
-               "--preview", "-f", "--filename", "-c", "--color", "--target", "--owner",
-               "--format", "-A", "--author-email", "--match-head-commit", "--source", "--env"}
-API_TEXT = {"-f", "--raw-field"}
-API_FIELD = {"-F", "--field"}
-API_WRITES = re.compile(r"(^|/)repos/[^/]+/[^/]+/(git/|contents/|merges|branches/|releases|"
-                        r"tags|pulls/\d+/merge|merge-upstream)")
-GRAPHQL_WRITES = re.compile(r"\b(createRef|updateRefs?|deleteRef|mergePullRequest|mergeBranch|"
-                            r"createCommitOnBranch|enablePullRequestAutoMerge|"
-                            r"updatePullRequestBranch)\b")
 GH_WRAPPED = re.compile(r"(^|[\s;&|(`$'\"])gh\s+(pr|issue|release|gist|api|repo|label|"
                         r"variable|project|alias)\b")
 
 
-def gh_subcommand(args):
-    """(group, action) when args post text or change a repository, else None."""
-    if not args or args[0] not in GH_TEXT:
-        return None
-    actions = GH_TEXT[args[0]]
-    if actions is None:
-        return args[0], ""
-    if len(args) > 1 and args[1] in actions:
-        return args[0], args[1]
-    return None
+# in_force: the gh wrapper runs as `gh` in this session. sees: it surely does for the gh
+# being checked, so what the text does not show is left to it. A form nobody thought of is
+# then judged as without the wrapper, not let through.
+# left: why the last gh left to it would have been denied.
+WRAPPER = SimpleNamespace(in_force=False, sees=False, left=None)
+# Any sign that the command may change which gh runs, or the config the wrapper finds. A
+# mere mention counts, except the use of a value (`$HOME`, `.path`).
+MAY_CHANGE_GH = re.compile(
+    r"(?<![\w$.{/-])(PATH|path|HOME|XDG_CONFIG_HOME|BASH_ENV|ENV|ZDOTDIR|PYTHONPATH|PYTHONHOME)\b|"
+    r"\$\{(PATH|path|HOME|XDG_CONFIG_HOME):?=|(?<![\w./-])gh\s*\(\s*\)")
+# Commands that leave the shell they run in as it is. Any other name may be a function that
+# changes PATH (`conda activate`), or `.`. A command named by a path is a program: it cannot.
+LEAVES_SHELL = set("""
+    [ [[ : ;; ;& ;;& case esac fi done for select in break continue exit return shift wait true
+    false test echo printf cd pushd popd pwd set jobs kill sleep type which whence
+    cat tee head tail grep egrep fgrep rg sed awk gawk cut sort uniq tr wc nl diff cmp comm paste
+    column fold fmt tac rev xxd od base64 sha256sum md5sum seq date basename dirname realpath
+    readlink stat file ls find fd tree du df cp mv rm mkdir rmdir ln touch mktemp chmod tar gzip
+    gunzip zip unzip curl wget jq yq python python3 node npm npx pnpm yarn uv uvx pip cargo go make
+    ruby perl git gh env xargs timeout nice bash sh dash ksh zsh sudo id whoami uname hostname
+    ps shellcheck shfmt ruff pytest""".split())
+DECLARES = {"export", "declare", "typeset", "local", "readonly", "read"}
+# Commands that run another one in the same environment: their options, and the options
+# whose value is the next word.
+RUNNERS = {
+    "xargs": (r"-[0rt]+|-[nPLId]\S+|--(null|no-run-if-empty)|--(max-args|max-procs|delimiter)=\S*",
+              r"-[nPLId]"),
+    "timeout": (r"-v|-[ks]\S+|--(foreground|preserve-status)|--(signal|kill-after)=\S+", r"-[ks]"),
+    "nice": (r"-n?\d+", r"-n"),
+}
+SHELL_FLAGS = re.compile(r"-[aefuvx]+|--norc|--noprofile|--posix")
+NO_ZSHENV = re.compile(r"-[aeuvx]*f[aefuvx]*c?")  # zsh reads its startup file even for -c
+SHELL_OPTIONS = {"pipefail", "errexit", "nounset", "xtrace", "noglob", "verbose"}
+AROUND = ("This `gh` post would not go through ccguard's gh wrapper, which checks what it sends: "
+          "gh is named by its path, or env clears what it needs. Run it as plain `gh`.")
+
+
+def runs_next(before):
+    """What the words `before` surely do with the next one, in this shell's environment:
+    "command" (run it), "string" (a shell runs it as its text), or None: not known."""
+    i, n = 0, len(before)
+    while i < n:
+        w = before[i]
+        i += 1
+        if ASSIGN.fullmatch(w) or w in PREFIXES or w == "env":
+            continue
+        if w in RUNNERS:
+            flags, valued = RUNNERS[w]
+            while i < n and re.fullmatch(f"{flags}|{valued}", before[i]):
+                i += 2 if re.fullmatch(valued, before[i]) else 1
+            if w == "timeout":
+                if i >= n or not re.fullmatch(r"[\d.]+[smhd]?", before[i]):
+                    return None
+                i += 1
+        elif w in SHELLS:
+            while i < n:
+                if SHELL_FLAGS.fullmatch(before[i]):
+                    i += 1
+                elif re.fullmatch(r"-[aefuvx]*o", before[i]) and before[i + 1:i + 2] \
+                        and before[i + 1] in SHELL_OPTIONS:
+                    i += 2
+                else:
+                    break
+            if w == "zsh" and not any(NO_ZSHENV.fullmatch(f) for f in before):
+                return None
+            last = i == n - 1 and re.fullmatch(r"-[aefuvx]*c", before[i])
+            return "string" if last else None
+        else:
+            return None
+    return "command" if i == n else None
+
+
+def leaves_shell(cmd):
+    """Whether the command surely changes nothing in the shell that runs it."""
+    if cmd[0] in DECLARES:  # what `export $(cat .env)` sets is not known
+        return all(re.fullmatch(r"-\w+|\w+(=.*)?", w, re.S) for w in cmd[1:])
+    if cmd[0] in ("[", "[[", "for", "select"):  # a command may follow without a `;`
+        return cmd[-1] in ("]", "]]") if cmd[0][0] == "[" else not {"do", "{"} & set(cmd)
+    return cmd[0] in LEAVES_SHELL or bool(re.fullmatch(r"[\w.~+@%-]*/[\w./+@%-]*", cmd[0]))
+
+
+def leave(reason):
+    """Leave a gh to the wrapper, or deny it for `reason` if that is not surely the gh run."""
+    if not WRAPPER.sees:
+        raise Deny(reason) from None
+    WRAPPER.left = reason
+
+
+def stop_leaving():
+    """From here on the shell may run another gh; in a loop, so may what came before."""
+    WRAPPER.sees = False
+    if WRAPPER.left:
+        raise Deny(WRAPPER.left)
 
 
 def check_gh(cwd, args, inputs, bodies, stdin_read, assigns, substituted):
     """`bodies`: every heredoc of the command, all checked, since one may rewrite a file
     this post reads. `stdin_read`: stdin is one of them, or one of the files `inputs`."""
-    sub = gh_subcommand(args)
-    if not sub:
+    post = read_post(args)
+    if not post:
         return
-    group, action = sub
-    if (group, action) == ("release", "create"):
-        raise Deny("`gh release create` creates a tag and publishes a release. Leave releases "
-                   "to the user.")
-    if (group, action) == ("repo", "sync"):
-        raise Deny("`gh repo sync` updates a branch on the remote. Leave it to the user.")
-    if group == "alias":
-        raise Deny("`gh alias` defines commands this gate cannot see. Leave aliases to the user.")
-    text_flags = TEXT_FLAGS[group]
-    texts, files, repo, endpoint, method, fields = [], list(inputs), None, None, None, False
-    i = 1 if group == "api" else 2
-    while i < len(args):
-        a = args[i]
-        if a.startswith("--") and "=" in a:
-            name, value, step = *a.split("=", 1), 1
-        elif len(a) > 2 and a[0] == "-" and a[1] != "-":
-            name, value, step = a[:2], a[2:], 1  # -bTEXT
-        else:
-            name, value, step = a, (args[i + 1] if i + 1 < len(args) else ""), 2
-        if group == "api" and name in API_TEXT | API_FIELD:
-            fields = True
-            field = value.partition("=")[2]
-            if name in API_FIELD and field.startswith("@"):
-                files.append(field[1:])
-            else:
-                texts.append((name, field))
-        elif name in text_flags:
-            texts.append((name, value))
-        elif name in FILE_FLAGS or (name == "-F" and group != "api"):
-            files.append(value)
-        elif name in VALUE_FLAGS:
-            if name in ("-R", "--repo"):
-                repo = value
-            elif name in ("-X", "--method"):
-                method = value.upper()
-            if step == 2 and value.startswith("-"):
-                step = 1  # a boolean spelled like a value flag (`gh pr merge -m -b ...`)
-        elif a.startswith("-"):
-            step = 1
-        else:
-            if group == "api" and endpoint is None and " " not in a:
-                endpoint = a
-            elif group == "gist":
-                files.append(a)
-            step = 1
-        i += step
-
-    if group == "api":
-        if API_WRITES.search(endpoint or "") and (fields or (method or "GET") != "GET"):
-            raise Deny("This `gh api` call changes refs, contents, merges or releases of a "
-                       "repository, the way a push would. Leave it to the user.")
+    group, texts, files = post.group, post.texts, [*inputs, *post.files]
     for where, value in texts + [("file", f) for f in files]:
         if ("$(" in value or "`" in value) and not HEREDOC_CAT.fullmatch(value):
             if any(s.strip() and s.strip() in value for s in substituted):
-                raise Deny(f"The {where} value of `gh {group}` comes from a command "
-                           "substitution, which cannot be checked before it is posted. "
-                           + HOW_TO_POST)
+                leave(f"The {where} value of `gh {group}` comes from a command "
+                      "substitution, which cannot be checked before it is posted. "
+                      + HOW_TO_POST)
     texts = [(w, v) for w, v in texts if not HEREDOC_CAT.fullmatch(v)]
     texts += [("heredoc", b) for b in bodies]
     for path in files:
         if path == "-":
             if not stdin_read:
-                raise Deny(f"`gh {group}` would read its text from stdin, which cannot be "
-                           "checked before it is posted. " + HOW_TO_POST)
+                leave(f"`gh {group}` would read its text from stdin, which cannot be "
+                      "checked before it is posted. " + HOW_TO_POST)
             continue
         full = os.path.join(cwd, os.path.expanduser(path))
         try:
@@ -562,31 +574,9 @@ def check_gh(cwd, args, inputs, bodies, stdin_read, assigns, substituted):
         except OSError:
             why = ("The gate does not expand shell variables." if "$" in path else
                    "The gate reads the file before this command runs.")
-            raise Deny(f"Cannot read `{path}`, which `gh {group}` would post. {why} "
-                       + HOW_TO_POST) from None
-    if group == "api" and (endpoint or "").strip("/") == "graphql":
-        if any(re.search(r"\bmutation\b", t) and GRAPHQL_WRITES.search(t) for _, t in texts):
-            raise Deny("This GraphQL mutation changes refs or merges pull requests, the way a "
-                       "push would. Leave it to the user.")
-
-    repo = repo or assigns.get("GH_REPO") or os.environ.get("GH_REPO")
-    m = re.match(r"/?repos/([^/{}]+)/([^/{}]+)", endpoint or "")
-    if repo:
-        destination = repo if repo.count("/") >= 2 else f"github.com/{repo}"
-    elif m:
-        destination = f"github.com/{m.group(1)}/{m.group(2)}"
-    elif group == "gist":
-        destination = "gist.github.com"
-    elif group == "api" and not re.match(r"/?repos/\{owner\}/\{repo\}", endpoint or ""):
-        destination = ""  # graphql, user, orgs, ...: unknown, so nothing is exempt
-    else:
-        destination = git_out(cwd, "remote", "get-url", "origin") or ""
-    patterns = content_patterns(destination)
-    for where, text in texts:
-        label = first_hit(text, patterns)
-        if label:
-            raise Deny(f"The {where} text that `gh {group}` would post matches {label}. "
-                       "Rewrite it before posting.")
+            leave(f"Cannot read `{path}`, which `gh {group}` would post. {why} "
+                  + HOW_TO_POST)
+    check_texts(post, texts, cwd, assigns.get("GH_REPO"))
 
 
 # --------------------------------------------------------------------- main
@@ -650,6 +640,15 @@ def pushes_or_posts(command):
             or GH_WRAPPED.search(" " + command))
 
 
+def without(word, substituted, command):
+    """The word less the substitutions this shell runs in it, which are checked by
+    themselves. Not one whose text the command also has elsewhere, as in single quotes."""
+    for body in set(substituted):
+        if body in word and command.count(body) == substituted.count(body):
+            word = word.replace(f"$({body})", "").replace(f"`{body}`", "")
+    return word
+
+
 def check_substitution(body, cwd, depth, bodies):
     try:
         return check(body, cwd, depth + 1, bodies)
@@ -685,7 +684,9 @@ def check(command, cwd, depth=0, outer=()):
         assigns, cmd = command_words(words)
         if not cmd:
             continue
-        name = name_of(cmd[0])
+        if WRAPPER.sees and not leaves_shell(cmd):
+            stop_leaving()
+        name, start = name_of(cmd[0]), len(words) - len(cmd)
         if name == "cd":
             target = os.path.join(here, os.path.expanduser(cmd[1] if len(cmd) > 1 else "~"))
             if os.path.isdir(target):  # `cd "$(...)"` and the like cannot be followed
@@ -699,11 +700,17 @@ def check(command, cwd, depth=0, outer=()):
                 raise Deny("This push overrides HOME or git's config environment, which can "
                            "take the pre-push gate out. Push without the override.")
         elif name == "gh":
+            if WRAPPER.in_force and writes(cmd[1:]) and (
+                    cmd[0] != "gh" or runs_next(words[:start]) != "command"):
+                raise Deny(AROUND)
             check_gh(here, cmd[1:], inputs, bodies, stdin_read, assigns, substituted)
         elif name in SHELLS and "-c" in cmd[1:] and depth < MAX_DEPTH:
             k = cmd.index("-c", 1)
             if k + 1 < len(cmd):
+                sees = WRAPPER.sees
+                WRAPPER.sees = sees and runs_next(words[:start + k + 1]) == "string"
                 pushes += check(cmd[k + 1], here, depth + 1, bodies)
+                WRAPPER.sees = sees
         elif name == "eval" and depth < MAX_DEPTH:
             pushes += check(" ".join(cmd[1:]), here, depth + 1, bodies)
         else:
@@ -715,8 +722,19 @@ def check(command, cwd, depth=0, outer=()):
                                    "the pre-push gate does not run. Push as yourself.")
                     pushes.append(here)
                 if (n == "gh" and gh_subcommand(cmd[k + 1:])) or GH_WRAPPED.search(cmd[k]):
-                    raise Deny(f"A `gh` post runs inside `{cmd[0]}`, where the gate cannot check "
-                               "it. Run it as a plain command of its own.")
+                    why = (f"A `gh` post runs inside `{cmd[0]}`, where the gate cannot check "
+                           "it. Run it as a plain command of its own.")
+                    how = runs_next(words[:start + k]) if WRAPPER.sees else None
+                    if how == "command" and cmd[k] == "gh":
+                        leave(why)
+                        check_gh(here, cmd[k + 1:], inputs, bodies, stdin_read, assigns, substituted)
+                        break  # what follows is gh's own text
+                    if how == "string" and depth < MAX_DEPTH:
+                        leave(why)
+                        pushes += check(cmd[k], here, depth + 1, bodies)
+                    elif not WRAPPER.sees or n == "gh" or GH_WRAPPED.search(
+                            without(cmd[k], substituted, stripped)):
+                        raise Deny(why)
     for _, body in waiting:  # after the last command, such as `> "$(...)"` alone
         pushes += check_substitution(body, here, depth, bodies)
     if pushes and CONFIG_ENV.search(command):  # e.g. `export HOME=/tmp; git push`
@@ -755,6 +773,11 @@ def main():
     if not relevant(command):
         return 0
     set_budget(25)
+    try:
+        WRAPPER.in_force = gh_wrapper_enabled() and gh_wrapper.in_force(data.get("session_id"))
+    except Deny:  # an invalid config: the text check goes on, and denies a post for it
+        pass
+    WRAPPER.sees = WRAPPER.in_force and not MAY_CHANGE_GH.search(command.replace("\\\n", ""))
     try:
         pushes = check(command, cwd)
         check_hooks_write(command, pushes)

@@ -64,8 +64,8 @@ resolutions of merge commits.
 **Keeping the gate in force — PreToolUse.** ccguard denies `--no-verify` on a git command,
 writing `core.hooksPath` (reading it is fine), clearing `CLAUDECODE` or the environment
 around git, overriding `HOME`, `XDG_CONFIG_HOME` or `GIT_CONFIG_*` around a push, a push
-through `sudo`, `git send-pack`, and writes to ccguard's config or plugin files (from Bash,
-and from the Edit/Write tools via `protect-files.py`). `bash -c`, `sh -c` and `eval` strings,
+through `sudo`, `git send-pack`, and writes to ccguard's config or plugin files or to the
+records of its gh wrapper (from Bash, and from the Edit/Write tools via `protect-files.py`). `bash -c`, `sh -c` and `eval` strings,
 and what `$(...)` and backticks run, are checked like the command itself.
 
 The hooks directory is checked by its content instead of by command text: before every Bash
@@ -92,6 +92,34 @@ where the shell would expand it (not inside single quotes), and
 (REST, or GraphQL ref and merge mutations) are denied: they change a repository the way a
 push would. `gh pr merge` is left to your permission rules — put it under `ask`.
 
+**gh posts, checked after the shell — the gh wrapper (opt-in, new in 0.4.0).** The check above
+reads the command text, so it cannot see what the shell makes of it: `-b "$X"`, an unquoted
+heredoc, `--body "$(cat "$F")"` and `--body-file /dev/stdin` go through unchecked
+([#7](https://github.com/LevNas/ccguard/issues/7)), while a harmless `echo "$(gh issue list)"` is
+denied. With `"gh_wrapper": true` in the config below, ccguard puts its own `gh` first on
+`PATH` in Claude's shell at session start. It reads the final arguments, files and stdin,
+applies the same rules, and only then runs your real `gh`, unchanged. Pipes, variables and
+substitutions then work, because there is nothing left to guess.
+
+- **It is used only when it is seen to work.** The wrapper records that it ran in this
+  session. Without that record the command text is checked as above, so the first `gh` after
+  a session starts, resumes or is compacted still follows those rules.
+- **The text check goes on, and gives way only where the wrapper surely looks.** What it can
+  read is denied as before: a private value or a repository change in plain sight. What it
+  cannot read is left to the wrapper when `gh` is a plain command, or runs inside `xargs`,
+  `timeout`, `nice`, `bash -c` or a substitution. Any other way to run it (`sudo`, `nix`,
+  `ssh`, a login shell, a command ccguard does not know) is judged as without the wrapper, and
+  so is every `gh` in a call that may set `PATH` or `HOME` (using `$HOME` is fine), or runs
+  anything not known to leave the shell as it is: `source`, `alias`, `conda activate`, a function of your own. A post by the
+  path of `gh` is denied.
+- **A denial comes in the middle of a call.** Commands before the post have already run; the
+  message says so.
+- **Not seen**: a program that posts without `gh` (`curl`), and a script that calls `gh` by its
+  path. Do not switch it on if your shell profile makes `gh` an alias or a function that runs
+  another `gh`: that goes around the wrapper, and ccguard cannot tell. It adds about 20 ms to each `gh` call.
+- **Tested on Linux with bash and zsh.** macOS has not been tried. While it is on, Claude's
+  PowerShell tool may not get the variables that session hooks set, this one included.
+
 **Content patterns.** Secret shapes (private keys; GitHub, Anthropic, AWS and Slack tokens;
 raw 1Password item ids in `op://` references) block everywhere. Private identifiers block
 except for destinations you mark as private:
@@ -100,7 +128,8 @@ except for destinations you mark as private:
 // ~/.config/ccguard/push-gate.json  (outside every repository; never commit it)
 {
   "private_patterns": ["<a work handle>", "<a private repository name>"],
-  "skip_remotes": ["github\\.com[:/]<you>/<private-repo>"]
+  "skip_remotes": ["github\\.com[:/]<you>/<private-repo>"],
+  "gh_wrapper": true  // optional; true or false, without this comment
 }
 ```
 
@@ -136,6 +165,7 @@ Via the marketplace:
 bash tests/test_block_ai_attribution.sh
 python3 tests/test_pre_push_gate.py
 python3 tests/test_push_gate.py
+python3 tests/test_gh_wrapper.py
 python3 tests/test_protect_files.py
 ```
 

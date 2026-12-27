@@ -15,9 +15,11 @@ import os
 import subprocess
 import sys
 import tempfile
+import time
 
 HOOK = os.path.join(os.path.dirname(os.path.abspath(__file__)), "..", "hooks", "push-gate.py")
 INSTALL = os.path.join(os.path.dirname(HOOK), "install_git_hooks.py")
+WRAPPER = os.path.join(os.path.dirname(os.path.abspath(HOOK)), "gh-wrapper", "gh")
 TOKEN = "gh" + "p_" + "A" * 36
 FAILURES = []
 
@@ -61,17 +63,17 @@ class Repo:
         subprocess.run(["git", "-C", cwd, *args], check=True, capture_output=True,
                        env=self.env() if hasattr(self, "work") else None)
 
-    def config(self, private=(), skip=()):
+    def config(self, private=(), skip=(), **more):
         os.makedirs(os.path.join(self.config_home, "ccguard"), exist_ok=True)
         with open(os.path.join(self.config_home, "ccguard", "push-gate.json"), "w") as f:
-            json.dump({"private_patterns": list(private), "skip_remotes": list(skip)}, f)
+            json.dump({"private_patterns": list(private), "skip_remotes": list(skip), **more}, f)
 
     def write(self, name, text):
         with open(os.path.join(self.work, name), "w", encoding="utf-8") as f:
             f.write(text)
 
     def run(self, command):
-        payload = {"tool_input": {"command": command}, "cwd": self.work}
+        payload = {"tool_input": {"command": command}, "cwd": self.work, "session_id": "s-1"}
         proc = subprocess.run([sys.executable, HOOK], input=json.dumps(payload),
                               capture_output=True, text=True, env=self.env(), timeout=60)
         return proc.returncode, proc.stderr
@@ -752,6 +754,179 @@ def test_gh_repository_changes():
          0, gh_setup())
     case("allowed: gist with a file name option", "gh gist create -f name.md body.md", 0,
          gh_setup("hi"))
+
+
+# --------------------------------------------------- with the gh wrapper in force
+
+def wrapped(session="s-1", wrapper=WRAPPER, **config):
+    """gh_setup with the wrapper switched on, and its record of having run in `session`."""
+    def setup(repo):
+        repo.config(private=[r"secret-handle"], **{"gh_wrapper": True, **config})
+        repo.write("body.md", "secret-handle")
+        records = os.path.join(repo.data, "ccguard", "gh-wrapper")
+        os.makedirs(records)
+        with open(os.path.join(records, session), "w") as f:
+            f.write(wrapper)
+    return setup
+
+
+POST = "gh pr comment 1 -b secret-handle"
+UNREAD = "gh pr comment 1 --body-file new.md"  # denied without the wrapper: no such file yet
+READ = "gh api users/octocat/keys --jq length"
+# Ways to run a command that surely keep the wrapper as its gh.
+PLAIN = ("{}", "X=1 {}", "env X=1 {}", "command {}", "time {}", "timeout 9 {}", "timeout -k 5 9s {}",
+         "nohup {}", "nice -n 5 {}", "echo 1 | xargs {}", "seq 3 | xargs -r -n 1 -P 2 {}",
+         "env X=1 timeout 9 {}", "bash -c '{}'", "bash -ec '{}'", "bash -euo pipefail -c '{}'",
+         "bash --norc -c '{}'", "zsh -fc '{}'", "timeout 9 bash -c '{}'", "echo 1 | xargs sh -c '{}'",
+         "timeout 9 bash -c \"bash -ec '{}'\"", 'x="$({})"', 'echo "$({})"', "for i in 1 2; do {}; done",
+         "cd . && {}", "bash -c 'cd . && {}'", "zsh -f -c '{}'", "zsh -f -ec '{}'",
+         "set -euo pipefail; export A=1; test -n x && [ -n x ] && {}", "sh ./no-such.sh; {}",
+         "/bin/true; ./no-such.sh; {}", "case a in a) {};; esac", "if [[ -n x ]]; then {}; fi",
+         "~/no-such.sh; {}")
+# Ways that change what gh is, or may.
+AROUND = ("PATH=/usr/bin; {}", "PATH=/usr/bin {}", "env PATH=/usr/bin {}", "PATH+=:/x; {}",
+          "export A=1 PATH=/usr/bin; {}", "unset PATH; {}", "typeset -x PATH=/usr/bin\n{}",
+          "path=(/usr/bin $path); {}", "path+=/x; {}", "HOME=/x {}", "export XDG_CONFIG_HOME=/x; {}",
+          "read PATH < f; {}", "printf -v PATH /usr/bin; {}", "for PATH in /usr/bin; do {}; done",
+          "env -i {}", "env - {}", "env --ignore-environment X=1 {}", "env -u PATH {}", "env -C /tmp -i {}",
+          "env -u X -i {}", "env -uLESS -i {}", "env -vu PATH {}", "env --unset PATH {}",
+          "env --unset=HOME {}", "command -p {}", "/usr/bin/{}", "./{}", "gh() {{ /usr/bin/true; }}; {}",
+          "function gh {{ /usr/bin/true; }}; {}", "alias gh=/usr/bin/gh; {}", "hash -p /usr/bin/gh gh; {}",
+          ". ./env.sh; {}", "source env.sh && {}", "X=1 . ./env.sh; {}", "sudo {}", "ssh host {}",
+          "firejail {}", "flatpak-spawn --host {}", "setpriv --reset-env {}", "nix shell nixpkgs#gh -c {}",
+          "mise exec -- {}", "direnv exec . {}", "docker run --rm image {}", "systemd-run --user {}",
+          "tmux new-window {}", "unknown-command {}",
+          "if . ./env.sh; then {}; fi", "while . ./env.sh; do {}; done", "\\. ./env.sh; {}",
+          "conda activate x && {}", "nvm use 20; {}", "a-function-perhaps; {}",
+          "for i in 1 2; do {}; conda activate x; done", "export $(cat .env); {}",
+          "export \"$(cat .env)\"; {}", "noglob . ./env.sh; {}", "trap true EXIT; {}",
+          "X+=/a . ./env.sh; {}", "A[1]=/a . ./env.sh; {}", "for i do . ./env.sh; done; {}",
+          "for i in a; {{ . ./env.sh; }}; {}", "if [[ -n x ]] . ./env.sh; {}", "$X/a; {}")
+SHELLS_AROUND = ("zsh -c '{}'", "zsh -ec '{}'", "bash -lc '{}'", "bash -l -c '{}'", "zsh -i -c '{}'", "bash --login -c '{}'",
+                 "bash -o errexit -l -c '{}'", "bash --rcfile /x -i -c '{}'", "bash --rcfile=/x -ic '{}'",
+                 "bash -eo pipefail -lc '{}'", "zsh -o login -c '{}'",
+                 "BASH_ENV=/x bash -c '{}'", "ZDOTDIR=/x zsh -c '{}'", "nix-shell -p gh --run '{}'",
+                 "ssh host '{}'", "watch '{}'", "sudo bash -c '{}'", 'eval "$(mise activate bash)"; {}')
+
+
+def test_wrapper_sees_what_the_text_does_not_show():
+    for form in PLAIN:
+        case(f"denied without the wrapper: {form}", form.format(UNREAD), 2, gh_setup())
+        case(f"left to the wrapper: {form}", form.format(UNREAD), 0, wrapped())
+    for cmd in ("cat body.md | gh pr comment 1 --body-file -", 'gh pr comment 1 -b "$(cat body.md)"',
+                "cat body.md | gh api repos/o/r/issues --input -", 'gh pr comment 1 -F "$F"',
+                'F=body.md; gh pr comment 1 --body "$(cat "$F")"', f'echo "keys: $({READ})"',
+                f'[ "$({READ})" = 9 ]', 'echo "$(gh issue list)"', 'echo "`gh issue list`"',
+                "timeout 9 bash -c 'gh pr view 1'", "echo 1 | xargs gh api -X GET search/issues -f q=x",
+                'cat "$HOME/x" | gh pr comment 1 -F -', "gh api x --jq '.[].path' | gh pr comment 1 -F -"):
+        case(f"left to the wrapper: {cmd!r}", cmd, 0, wrapped())
+
+
+def test_wrapper_does_not_loosen_what_the_text_shows():
+    """A private value or a change to a repository in plain sight is denied as before."""
+    for form in PLAIN:
+        case(f"denied: a private value: {form}", form.format(POST), 2, wrapped())
+        case(f"denied: a release: {form}", form.format("gh release create v1"), 2, wrapped())
+
+
+def test_wrapper_only_where_it_is_surely_used():
+    """Everything not known to keep the wrapper is judged as without it."""
+    for form in AROUND + SHELLS_AROUND:
+        case(f"denied: {form}", form.format(UNREAD), 2, wrapped())
+    for outer in ("bash -c '{}'", "bash -ec '{}'", "timeout 9 bash -c '{}'", "echo 1 | xargs sh -c '{}'",
+                  'x="$({})"'):
+        for form in AROUND:
+            if form.endswith("/{}") and outer not in ("bash -c '{}'", 'x="$({})"'):
+                continue  # not seen without the wrapper either
+            cmd = outer.format(form.format(UNREAD))
+            case(f"denied: {cmd!r}", cmd, 2, wrapped())
+    for tail in ("curl -X GET http://x", "gh api -X GET user"):
+        for form in ("sudo {}", "timeout 9 bash -c 'sudo {}'", "bash -ec 'PATH=/x; {}'"):
+            cmd = form.replace("{}", f"gh api repos/o/r/issues -F body=@new.md; {tail}")
+            case(f"denied: {cmd!r}", cmd, 2, wrapped())
+    case("denied: a post printed into a shell", f"echo 'PATH=/x {UNREAD}' | sh", 2, wrapped())
+    case("denied: a post as an argument of a shell", f"xargs sh -c 'sh -c \"$1\"' _ '{UNREAD}'", 2, wrapped())
+    case("denied: not parsed", "echo $'don\\'t'\n" + POST, 2, wrapped())
+
+
+def test_wrapper_text_that_only_looks_like_a_substitution():
+    """A substitution of this shell is checked by itself; the same text in single quotes is not one."""
+    for cmd in ("""echo "$(gh pr comment 1 -b hi)"; python3 'x=$(gh pr comment 1 -b hi)'""",
+                """python3 "$(gh pr comment 1 -b hi)" 'x=$(gh pr comment 1 -b hi)'""",
+                "echo `gh pr comment 1 -b hi`; python3 'x=`gh pr comment 1 -b hi`'"):
+        case(f"denied: {cmd!r}", cmd, 2, wrapped())
+
+
+def test_wrapper_sees_is_restored():
+    case("left to the wrapper: after a login shell", f"bash -l -c true; {UNREAD}", 0, wrapped())
+
+
+def test_wrapper_named_by_its_path():
+    for form in ("/usr/bin/{}", "./{}", "env -i {}", "bash -c '/usr/bin/{}'"):
+        for post in ("gh pr comment 1 -b clean", "gh pr comment 1 -b $X", "gh api repos/o/r/labels/x -X DELETE"):
+            err = case(f"denied: {form}: {post}", form.format(post), 2, wrapped())
+            check(f"  and says how: {form}", "as plain `gh`" in err, err)
+        for read in ("gh pr view 1", READ, "gh api -X GET search/issues -f q=x"):
+            case(f"allowed: {form}: {read}", form.format(read), 0, wrapped())
+    case("denied: a method given twice", "/usr/bin/gh api -X GET -X POST repos/o/r/issues -f title=x", 2, wrapped())
+
+
+def test_pr_review_comment_takes_no_value():
+    """`--comment` holds the text in `gh pr close`, but is only a mark in `gh pr review`."""
+    for cmd in ("gh pr review 1 --comment -b secret-handle", "gh pr review 1 -c -b secret-handle",
+                "gh pr review -c 1 --body=secret-handle", "gh pr review 1 --comment --body-file body.md",
+                "gh pr review 1 -c -F body.md", "gh pr review 1 -cbsecret-handle", "gh pr close 1 -c secret-handle"):
+        for name, setup in (("", gh_setup("secret-handle")), (", wrapper in force", wrapped())):
+            case(f"denied: {cmd}{name}", cmd, 2, setup)
+        case(f"allowed: clean: {cmd}", cmd.replace("secret-handle", "hi"), 0, gh_setup("other-handle"))
+
+
+def test_wrapper_not_in_force():
+    """Without proof that the wrapper is the gh in use, the text is checked as before."""
+    for name, setup in (("no record", gh_setup("secret-handle")),
+                        ("a record of another session", wrapped(session="s-2")),
+                        ("a wrapper that is gone", wrapped(wrapper="/nonexistent/gh-wrapper/gh")),
+                        ("an empty record", wrapped(wrapper="")),
+                        ("switched off", wrapped(gh_wrapper=False)),
+                        ("not true or false", wrapped(gh_wrapper="yes"))):
+        case(f"text check, {name}: a private value", POST, 2, setup)
+        case(f"text check, {name}: a pipe", "cat body.md | gh pr comment 1 --body-file -", 2, setup)
+        case(f"text check, {name}: a read alone passes", "gh pr view 1", 0, setup)
+
+
+def test_wrapper_setting_must_be_a_boolean():
+    case("a clean post, gh_wrapper not true or false", "gh pr comment 1 -b clean", 2, wrapped(gh_wrapper="yes"))
+
+
+def test_wrapper_record_is_the_users():
+    for cmd in ("echo /x/gh > ~/.local/share/ccguard/gh-wrapper/s-1",
+                "cp /tmp/a ~/.local/share/ccguard/gh-wrapper/s-1",
+                "cd ~/.local/share/ccguard && echo /x/gh > gh-wrapper/s-1",
+                "rm -r ~/.local/share/ccguard/gh-wrapper"):
+        case(f"denied: {cmd!r}", cmd, 2, wrapped())
+    case("allowed: reading the record", "cat ~/.local/share/ccguard/gh-wrapper/s-1", 0, wrapped())
+    case("allowed: editing the wrapper's source", "cp /tmp/a src/ccguard/hooks/gh-wrapper/gh", 0, wrapped())
+
+
+def test_wrapper_long_command():
+    """The time grows with the length, not with its square: the hook has 30 seconds."""
+    for name, cmd in (("a string", "timeout 9 bash -c 'echo " + "word gh pr " * 20000 + "view'"),
+                      ("arguments", "echo " + "word gh pr " * 20000 + "view")):
+        start = time.monotonic()
+        case(f"long: {name}", cmd, 0, wrapped())
+        check(f"  in time: {name}", time.monotonic() - start < 10, time.monotonic() - start)
+
+
+def test_wrapper_leaves_git_checks_alone():
+    for cmd in ("git push --no-verify origin feat", f"{UNREAD}; git push --no-verify origin feat",
+                'x="$(gh pr view 1; git push --no-verify origin feat)"',
+                "xargs gh pr view; git config core.hooksPath /x", "sudo git push origin feat",
+                "CLAUDECODE= git push origin feat", "git push origin feat; echo \"it's",
+                "gh pr view 1; git push origin 'feat"):
+        case(f"denied with the wrapper in force: {cmd!r}", cmd, 2, wrapped())
+    case("denied with the wrapper in force: a push where the gate is off", "git push origin feat", 2,
+         wrapped(), active=False)
+    case("allowed with the wrapper in force: a push", "git push origin feat", 0, wrapped())
 
 
 def main():

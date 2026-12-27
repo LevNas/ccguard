@@ -2,6 +2,49 @@
 
 All notable changes to this project will be documented in this file.
 
+## [0.4.0] - 2026-12-26
+
+### Added
+- **gh wrapper (opt-in): gh posts are checked after the shell has expanded them.** With
+  `"gh_wrapper": true` in the config, a `gh` of ccguard's own comes first on `PATH` in Claude's
+  shell. It checks the final arguments, files and stdin of a post, then runs the real `gh`
+  with the same arguments and input. This closes forms 1 to 9 of #7 (an unquoted heredoc, a
+  shell variable, `$(cat "$F")`, `/dev/stdin`, ...) and ends the denials of reads such as
+  `echo "$(gh issue list)"`. Without the setting posts are checked as in
+  0.3.2, with the fix below.
+- In a session where the wrapper has run as `gh`, push-gate leaves to it what the text does not
+  show, for a `gh` that surely is the wrapper: a plain command, or one inside `xargs`,
+  `timeout`, `nice`, `bash -c` or a substitution, in a call that runs only commands known to
+  leave the shell as it is. Everything else is judged as before.
+
+### Changed
+- What a gh post would send is now read by `hooks/lib/gh_posts.py`, shared by both checks.
+- Commands that write to the records of the wrapper are denied, with or without the setting.
+
+### Fixed
+- **`gh pr review --comment` hid the text after it.** `--comment` (`-c`) takes no value there,
+  but the `--body` or `--body-file` that followed was read as its value and not checked.
+
+### Verified
+- With the setting off, 766 git and gh commands from past sessions and 6,000 joined at random,
+  as text: no verdict or message differs from 0.3.2.
+- With the wrapper in force, the 766 commands as text: 37 are no longer denied, each because
+  the text could not be read; none is newly denied. Of 1,500 random commands with a bad piece,
+  no private value in plain sight and no `git push --no-verify` is let through.
+- The 33 forms push-gate leaves to the wrapper, run in bash and zsh: the wrapper checks each.
+- 24 ways to hand a text to a post, run in bash and zsh with a recording fake in place of the
+  real gh: a private value never reaches it, a clean text does.
+
+### Known
+- Forms 10 to 17 of #7 are as before.
+- Not checked, by either check: options before the action (`gh -R <repo> pr comment`),
+  aliases such as `gh gist new`, short options joined into one word (`gh pr create -dF
+  <file>`), the files of `--template`, `--recover` and `--attach`, `gh project item-edit
+  --text`, and `gh` by its path inside a string that is not a plain `bash -c '...'`.
+- A call that may change `PATH` (`source`, an unknown command, ...) is judged as without the
+  wrapper, so forms 1 to 9 of #7 stay open there.
+- Not tried on macOS, or with Claude's PowerShell tool.
+
 ## [0.3.2] - 2026-12-26
 
 ### Fixed
