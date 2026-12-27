@@ -94,8 +94,6 @@ def read_post(args):
     if group == "alias":
         raise Deny("`gh alias` defines commands this gate cannot see. Leave aliases to the user.")
     text_flags = TEXT_FLAGS[group]
-    if action == "review":  # there `--comment` takes no value: the text is in `--body`
-        text_flags = text_flags - {"-c", "--comment"}
     texts, files, repo, endpoint, method, fields = [], [], None, None, None, False
     i = 1 if group == "api" else 2
     while i < len(args):
@@ -113,6 +111,8 @@ def read_post(args):
                 files.append(field[1:])
             else:
                 texts.append((name, field))
+        elif action == "review" and a in ("-c", "--comment"):
+            step = 1  # takes no value here: the text is in `--body`
         elif name in text_flags:
             texts.append((name, value))
         elif name in FILE_FLAGS or (name == "-F" and group != "api"):

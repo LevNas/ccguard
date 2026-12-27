@@ -875,7 +875,7 @@ def test_pr_review_comment_takes_no_value():
     """`--comment` holds the text in `gh pr close`, but is only a mark in `gh pr review`."""
     for cmd in ("gh pr review 1 --comment -b secret-handle", "gh pr review 1 -c -b secret-handle",
                 "gh pr review -c 1 --body=secret-handle", "gh pr review 1 --comment --body-file body.md",
-                "gh pr review 1 -c -F body.md", "gh pr close 1 -c secret-handle"):
+                "gh pr review 1 -c -F body.md", "gh pr review 1 -cbsecret-handle", "gh pr close 1 -c secret-handle"):
         for name, setup in (("", gh_setup("secret-handle")), (", wrapper in force", wrapped())):
             case(f"denied: {cmd}{name}", cmd, 2, setup)
         case(f"allowed: clean: {cmd}", cmd.replace("secret-handle", "hi"), 0, gh_setup("other-handle"))
