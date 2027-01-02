@@ -1069,6 +1069,10 @@ def test_gh_current_repository_says_what_to_do():
              "`repos/<owner>/<repo>/")):
         err = case(f"denied: {name}", cmd, 2, setup)
         check(f"says to use {name}", hint in err and "upstream" in err, err)
+        check(f"says that the choice comes first: {name}", "the one chosen with `gh repo set-default`, else" in err, err)
+    err = case("denied: gh variable, origin chosen", "gh variable set NAME -b secret-handle", 2, remotes(both, {"origin": "base"}))
+    check("says that the choice does not count for gh variable", "whatever was chosen with `gh repo set-default`" in err
+          and "else `upstream`" not in err and "`-R <owner>/<repo>`" in err, err)
     for name, cmd, setup in (
             ("one remote", "gh pr comment 1 -b secret-handle", remotes({"origin": PUBLIC})),
             ("-R", "gh pr comment 1 -R o/public -b secret-handle", remotes(both)),

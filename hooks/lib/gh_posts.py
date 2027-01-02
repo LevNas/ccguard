@@ -418,8 +418,10 @@ def _how_to_name(post, cwd, destination, gh_repo):
     if destination in _named(post, gh_repo)[0] or len((git_out(cwd, "remote") or "").split()) < 2:
         return ""
     how = {"api": "`repos/<owner>/<repo>/...` as the endpoint", "repo edit": "`gh repo edit <owner>/<repo>`"}
-    return (" The command names no repository, so gh takes one of the remotes: the one chosen with "
-            "`gh repo set-default`, else `upstream`, `github` or `origin`, in that order. If another "
+    order = ("`upstream`, `github` or `origin`, in that order, whatever was chosen with `gh repo "
+             "set-default` (ccguard checks that one too)" if post.group == "variable" else
+             "the one chosen with `gh repo set-default`, else `upstream`, `github` or `origin`, in that order")
+    return (f" The command names no repository, so gh takes one of the remotes: {order}. If another "
             "one is meant, name it: " + (how.get(post.group) or how.get(f"{post.group} {post.action}")
                                          or "`-R <owner>/<repo>`") + ".")
 

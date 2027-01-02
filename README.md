@@ -92,8 +92,11 @@ the repository that a `gh api` endpoint or `gh repo edit` names, or else the fir
 URL in the arguments, the last `-R`, `GH_REPO`, the remote gh would take. That is the one chosen
 with `gh repo set-default`, else `upstream`, `github`, `origin`, then any other. Where this cannot
 be told (remotes on several hosts, several with none of these names), every remote gh may take
-has to be in `skip_remotes` for the post to be exempt; `-R <owner>/<repo>` settles it.
-It is unknown, so nothing is exempt, for a project, a new
+has to be in `skip_remotes` for the post to be exempt. Two commands differ, as in gh:
+`gh repo edit` without a repository does not look at `GH_REPO`, and `gh variable set` does not
+look at the choice, so both that one and the first remote count. Naming the repository settles it:
+`-R <owner>/<repo>`, or for `gh api` the endpoint and for `gh repo edit` its argument.
+The destination is unknown, so nothing is exempt, for a project, a new
 repository, a variable of an organization, a `gh api` endpoint outside `repos/`, and one
 given in a shell variable. Command substitution is denied only
 where the shell would expand it (not inside single quotes), and

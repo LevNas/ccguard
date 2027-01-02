@@ -346,7 +346,8 @@ def test_destination_in_the_arguments(e):
 
 @in_env
 def test_current_repository(e):
-    """Nothing names a repository, so gh picks a remote: see the same test of push-gate.py."""
+    """Nothing names a repository, so gh picks a remote: see
+    test_gh_current_repository in test_push_gate.py."""
     def git(*args):
         subprocess.run(["git", "-C", e.work, *args], check=True, env=e.env())
     git("remote", "set-url", "origin", "https://github.com/someone/private.git")
