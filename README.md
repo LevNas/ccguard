@@ -89,7 +89,11 @@ there yet, a path in a shell variable — is denied, as is a gh post wrapped in 
 absolute path written out. Stdin is read from the post's own heredoc, a plain
 `cat <<'EOF' |` before it, or `< file`. The destination is the gist site for a gist,
 the repository that a `gh api` endpoint or `gh repo edit` names, or else the first of these: a
-URL in the arguments, the last `-R`, `GH_REPO`, `origin`. It is unknown, so nothing is exempt, for a project, a new
+URL in the arguments, the last `-R`, `GH_REPO`, the remote gh would take. That is the one chosen
+with `gh repo set-default`, else `upstream`, `github`, `origin`, then any other. Where this cannot
+be told (remotes on several hosts, several with none of these names), every remote gh may take
+has to be in `skip_remotes` for the post to be exempt; `-R <owner>/<repo>` settles it.
+It is unknown, so nothing is exempt, for a project, a new
 repository, a variable of an organization, a `gh api` endpoint outside `repos/`, and one
 given in a shell variable. Command substitution is denied only
 where the shell would expand it (not inside single quotes), and

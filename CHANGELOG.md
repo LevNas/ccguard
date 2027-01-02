@@ -2,6 +2,42 @@
 
 All notable changes to this project will be documented in this file.
 
+## [0.5.1] - 2027-01-02
+
+A `gh` post that names no repository is now checked for the remote gh takes, not for `origin`
+(#7). If `origin` was in `skip_remotes` and gh took a public repository, private identifiers
+went through. Tokens and keys were not affected: they are denied everywhere.
+
+### Fixed
+- The remote chosen with `gh repo set-default`, else `upstream`, `github`, `origin`, then any
+  other, as gh does when it cannot ask. The remote `github` was not in the report of #7.
+- `gh variable set` does not look at the choice made with `gh repo set-default`, so both that one
+  and the first remote count.
+- `gh repo edit` without a repository does not look at `GH_REPO`, and neither does ccguard now.
+- The other way round: a post was denied for a public `origin` although gh took a remote in
+  `skip_remotes`.
+
+### Changed
+- Where ccguard cannot tell which remote gh takes, all it may take have to be in `skip_remotes`:
+  remotes on several hosts (gh leaves out those it is not logged in to, and ccguard does not read
+  its login), or several with none of the names above. A post with a private identifier that went
+  through before may be denied there, for example with a mirror on another host next to a skipped
+  `origin`. Name the repository with `-R`, or add the mirror to `skip_remotes`.
+- Such a denial says how gh picks the remote and how to name another repository.
+
+### Verified
+- gh 2.108.0, asked with reads only, took one of the repositories ccguard checks in 80 random
+  sets of remotes, and the expected one in each of the 22 of the tests.
+- 30,000 random sets against a port of gh's code, for every login: none missed, and more than
+  needed only in the cases under Changed and for `gh variable`.
+- With `origin` alone: no verdict or message differs from 0.5.0 in 766 past commands and 4,000
+  joined at random.
+
+### Known
+- Without the wrapper, a remote added or chosen in the same call, before the post, is not seen:
+  `git remote add upstream <url>; gh pr comment ...`. The wrapper sees it.
+- `-R <owner>/<repo>` is taken for github.com, also when `GH_HOST` names another host.
+
 ## [0.5.0] - 2027-01-02
 
 What a `gh` command would post is now read the way gh itself reads its arguments, for both the
@@ -66,7 +102,7 @@ through.
 - `--template` of `gh pr create` and `gh issue create` is the name of a template, not a file, so
   only the name is checked. 0.4.0 listed it as a file.
 - Without `-R` and the like, gh posts to the remote `upstream` if there is one, or to the one
-  chosen with `gh repo set-default`; ccguard looks at `origin`. As before.
+  chosen with `gh repo set-default`; ccguard looks at `origin`. Fixed in 0.5.1.
 - `--attach` of a file over 20 MB is denied, like any file too large to check.
 - `gh release create --help` and the like are denied too.
 - Forms 10 to 17 of #7 are as before. Not tried on macOS, or with Claude's PowerShell tool.
