@@ -78,16 +78,22 @@ affected. A command that pushes and may also write to the hooks is denied by its
 since the rewrite runs before it; push as a separate command.
 
 **gh posts — PreToolUse.** gh has no hook, so the text it would post is checked before the
-command runs: titles, bodies, notes, comments and descriptions of
-`gh pr|issue|release|gist|repo|label|variable|project`, `gh api` fields, and the files and
-heredocs they read. Text that cannot be read first — stdin from a pipe, `$(...)`, backticks,
-a file that is not there yet, a path in a shell variable — is denied, as is a gh post wrapped
-in another command. What works: write the text to a file in an earlier call, then pass its
+command runs: what is sent by the commands that write something (create, edit, comment, review,
+close, merge, rename, set, ...) of
+`gh pr|issue|discussion|release|gist|repo|label|variable|project|agent-task`, `gh api` fields,
+and the files and heredocs they read. The arguments are read the way gh reads them (options
+before the action, `-dF <file>`, `gh pr new`), and all of them are checked but those known to
+stay here or to name something that exists: a path, a branch, a label to add, a `--jq` filter.
+Text that cannot be read first — stdin from a pipe, `$(...)`, backticks, a file that is not
+there yet, a path in a shell variable — is denied, as is a gh post wrapped in another command. What works: write the text to a file in an earlier call, then pass its
 absolute path written out. Stdin is read from the post's own heredoc, a plain
-`cat <<'EOF' |` before it, or `< file`. The destination comes from `-R`,
-`GH_REPO`, the `gh api` endpoint or gist, else `origin`. Command substitution is denied only
+`cat <<'EOF' |` before it, or `< file`. The destination is the gist site for a gist,
+the repository that a `gh api` endpoint or `gh repo edit` names, or else the first of these: a
+URL in the arguments, the last `-R`, `GH_REPO`, `origin`. It is unknown, so nothing is exempt, for a project, a new
+repository, a variable of an organization, a `gh api` endpoint outside `repos/`, and one
+given in a shell variable. Command substitution is denied only
 where the shell would expand it (not inside single quotes), and
-`--body "$(cat <<'EOF' … EOF)"` is read from its heredoc. `gh release create`,
+`--body "$(cat <<'EOF' … EOF)"` is read from its heredoc. `gh release create` and `upload`,
 `gh repo sync`, `gh alias set` and `gh api` writes to refs, contents, merges and releases
 (REST, or GraphQL ref and merge mutations) are denied: they change a repository the way a
 push would. `gh pr merge` is left to your permission rules — put it under `ask`.
@@ -101,6 +107,11 @@ denied. With `"gh_wrapper": true` in the config below, ccguard puts its own `gh`
 applies the same rules, and only then runs your real `gh`, unchanged. Pipes, variables and
 substitutions then work, because there is nothing left to guess.
 
+- **A running session does not pick it up.** The setting takes effect when a session starts,
+  resumes or is compacted. A background job that you close and open again is still the same
+  process: run `/compact` there, or start a new session. To see whether the wrapper is in
+  place, look at the first line of `whence -a gh` (zsh) or `type -a gh` (bash) in Claude's
+  shell: it ends in `hooks/gh-wrapper/gh`. Until then the command text is checked as above.
 - **It is used only when it is seen to work.** The wrapper records that it ran in this
   session. Without that record the command text is checked as above, so the first `gh` after
   a session starts, resumes or is compacted still follows those rules.
@@ -168,6 +179,9 @@ python3 tests/test_push_gate.py
 python3 tests/test_gh_wrapper.py
 python3 tests/test_protect_files.py
 ```
+
+After an update of gh, `python3 tests/check_gh_flags.py` compares its options and commands with
+the table in `hooks/lib/gh_posts.py`. It only reads the help of gh.
 
 Dependency-light: `jq` for `block-ai-attribution`; `python3` and `git` for the push gate.
 

@@ -31,7 +31,7 @@ FAKE = """#!{python}
 import json, os, re, sys
 args, given = sys.argv[1:], {{}}
 names = [a.split("=@", 1)[-1].split("=", 1)[-1] if a.startswith("--") or "=@" in a else a for a in args]
-if any(n in ("-", "/dev/stdin") for n in names) or args[1:2] == ["git-credential"] or args == ["variable", "set", "NAME"]:
+if any(n in ("-", "/dev/stdin") for n in names) or args[1:2] == ["git-credential"] or args in (["variable", "set", "NAME"], ["gist", "create"]):
     given["stdin"] = sys.stdin.buffer.read().decode("latin-1")
 for n in names:
     if re.match(r"/(dev|proc/self)/fd/[0-9]+$", n):
@@ -259,6 +259,7 @@ def test_reading_does_not_wait_for_stdin(e):
 @in_env
 def test_repository_changes(e):
     for cmd in ("gh release create v1", "gh repo sync", "gh alias set x 'pr view'",
+                "gh release upload v1 a.zip", "gh release -R o/r new v1",
                 "gh api -X DELETE repos/o/r/git/refs/heads/x",
                 "gh api graphql -f query='mutation { deleteRef(input: {}) { x } }'",
                 "Q='mutation { mergePullRequest(input: {}) { x } }'; gh api graphql -f query=\"$Q\""):
@@ -278,6 +279,69 @@ def test_destination(e):
         check(f"{'allowed' if ok else 'denied'}: {name}", bool(calls) == ok, (proc.stderr, calls))
         check(f"no matched text in the message: {name}",
               TOKEN not in proc.stderr and "secret-handle" not in proc.stderr, proc.stderr)
+
+
+# More ways to write a post, as gh reads them. TEXT stands for the content of body.md.
+ARGUMENTS = {
+    "options before the action": 'gh pr -R o/r comment 1 -b "$(cat body.md)"',
+    "options before the group": "gh -R o/r pr comment 1 --body-file body.md",
+    "a value before the action": 'gh repo -h https://x.example create o/x --public -d "$(cat body.md)"',
+    "an empty word before the action": 'E=; gh pr "$E" comment -b "$(cat body.md)"',
+    "a file with another name in the gist": "gh gist edit 0123abcd -a new.md body.md",
+    "the name of a file in the gist": 'gh gist edit 0123abcd -a "$(cat body.md)" a.png',
+    "a variable from stdin, its file empty": "cat body.md | gh variable set NAME -f \"\"",
+    "a variable from stdin, its text empty": "cat body.md | gh variable set NAME -b \"\"",
+    "another name of the action": 'gh pr new -t x -b "$(cat body.md)"',
+    "another name of gist create": "cat body.md | gh gist new -",
+    "a gist from stdin, not named": "cat body.md | gh gist create",
+    "a public gist": "gh gist create -p body.md",
+    "joined short options": 'gh pr create -t x -dF body.md',
+    "a text joined to short options": 'gh pr create -t x -db"$(cat body.md)"',
+    "the text of a project field": 'gh project item-edit --id x --text "$(cat body.md)"',
+    "an attached file": "gh pr comment 1 --attach body.md",
+    "the text of an attached image": 'gh pr comment 1 -b x --attach "a.png#$(cat body.md)"',
+    "the text of an attached image, with a # in it": 'gh pr comment 1 -b x --attach "a.png#see #$(cat body.md)"',
+    "the name of a label": 'gh label create "$(cat body.md)"',
+    "joined options of gh api": 'gh api repos/o/r/issues -if body="$(cat body.md)"',
+    "a discussion": "cat body.md | gh discussion create -t x -c y -F -",
+    "a revert": 'gh pr revert 1 -b "$(cat body.md)"',
+    "an artifact": "gh issue artifact create 1 body.md",
+    "an agent task": 'gh agent-task create "$(cat body.md)"',
+    "an option the wrapper does not know": 'gh pr comment 1 --brand-new "$(cat body.md)"',
+}
+
+
+@in_env
+def test_arguments_are_read_as_gh_reads_them(e):
+    e.write("a.png", "png")
+    for shell in SHELLS:
+        for name, cmd in ARGUMENTS.items():
+            e.write("body.md", "hello-from-secret-handle")
+            proc, calls = e.run(cmd, shell)
+            check(f"{shell[0]}: denied: {name}", not calls and "BLOCKED (ccguard" in proc.stderr
+                  and "secret-handle" not in proc.stderr, (proc.returncode, proc.stderr, calls))
+            e.write("body.md", "clean-text")
+            proc, calls = e.run(cmd, shell)
+            check(f"{shell[0]}: allowed: {name}", len(calls) == 1, (proc.returncode, proc.stderr, calls))
+
+
+@in_env
+def test_destination_in_the_arguments(e):
+    """From a repository whose posts skip the private patterns to a public one."""
+    subprocess.run(["git", "-C", e.work, "remote", "set-url", "origin",
+                    "https://github.com/someone/private.git"], check=True, env=e.env())
+    for name, cmd, ok in (
+            ("origin", "gh pr comment 1 -b secret-handle", True),
+            ("a URL", 'U=https://github.com/o/public/pull/1; gh pr comment "$U" -b secret-handle', False),
+            ("a URL of a skipped one", "gh pr comment https://github.com/someone/private/pull/2 -b secret-handle", True),
+            ("the last of -R and --repo", 'A=someone/private B=o/public; '
+             'gh pr comment 1 -R "$A" --repo "$B" -b secret-handle', False),
+            ("a skipped one in a variable", 'A=someone/private; gh pr comment 1 -R "$A" -b secret-handle', True),
+            ("a number in a variable", 'N=1; gh pr comment "$N" -b secret-handle', True),
+            ("a new repository", "gh repo create o/x --public -d secret-handle", False),
+            ("a project", "gh project create --owner o --title secret-handle", False)):
+        proc, calls = e.run(cmd)
+        check(f"{'allowed' if ok else 'denied'}: to {name}", bool(calls) == ok, (proc.stderr, calls))
 
 
 @in_env

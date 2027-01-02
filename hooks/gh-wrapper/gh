@@ -24,7 +24,6 @@ from gh_posts import MAX_FILE, check_texts, gh_subcommand, read_post  # noqa: E4
 from gh_wrapper import remember  # noqa: E402
 
 FD = re.compile(r"/(?:dev|proc/self)/fd/(\d+)")
-GIST_VALUES = {"-d", "--desc", "-f", "--filename", "-a", "--add", "-r", "--remove"}
 
 
 def find_gh():
@@ -37,45 +36,6 @@ def find_gh():
              and os.path.isfile(os.path.join(d, "gh")) and os.access(os.path.join(d, "gh"), os.X_OK)]
     real = next((path for k, path in found if not own or k > own[0]), None)
     return real, bool(own) and not any(k < own[0] for k, _ in found)
-
-
-def options(args, with_value):
-    """(values of the options in `with_value` by name, positional arguments)."""
-    values, positional, i = {}, [], 0
-    while i < len(args):
-        a = args[i]
-        name, eq, value = a.partition("=")
-        if a == "--":
-            return values, positional + args[i + 1:]
-        if a.startswith("--") and eq:
-            values[name] = value
-        elif a in with_value:
-            values[a] = args[i + 1] if i + 1 < len(args) else ""
-            i += 1
-        elif len(a) > 2 and a[:2] in with_value:
-            values[a[:2]] = a[2:]
-        elif a == "-" or not a.startswith("-"):
-            positional.append(a)
-        i += 1
-    return values, positional
-
-
-def files_of(post, args):
-    """The files a post reads. read_post() takes a gist's `-` for an option and its id for
-    a file, and does not know the commands that read stdin without being told to."""
-    if post.group == "gist":
-        values, positional = options(args[2:], GIST_VALUES)
-        if args[1] == "create":
-            return positional or ["-"]
-        added = values.get("--add") or values.get("-a")
-        return positional[1:] or ([added] if added else [])
-    if post.group == "variable":
-        env_file = {"-f", "--env-file"}
-        values, _ = options(args[2:], env_file | {"-b", "--body", "-R", "--repo", "-e", "--env",
-                                                  "-o", "--org", "-r", "--repos", "-v", "--visibility"})
-        named = [v for k, v in values.items() if k in env_file]
-        return named or ([] if {"-b", "--body"} & set(values) else ["-"])
-    return post.files
 
 
 def read_all(stream, group):
@@ -121,9 +81,9 @@ def check(args):
     if not gh_wrapper_enabled():
         return
     set_budget(25)
-    post = read_post(args)
+    post = read_post(args, os.getcwd())
     texts = post.texts + [(f"file {path}", read_file(path, post.group))
-                          for path in files_of(post, args)]
+                          for path in post.files]
     check_texts(post, texts, os.getcwd())
 
 

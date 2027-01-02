@@ -24,15 +24,15 @@ gate runs:
   at the ccguard hooks directory (not set yet, or the repository sets its
   own).
 
-gh has no such hook, so its posts are checked here: titles, bodies, notes,
-comments, descriptions and fields of `gh pr|issue|release|gist|repo|label|
-variable|project|api`, and the files, redirected files and heredocs they
-read, against the content patterns of lib/ccguard_content.py. Text the
-shell would produce by command substitution (`$(...)` or backticks outside
-single quotes) and stdin from a pipe cannot be read first and are denied;
+gh has no such hook, so its posts are checked here: what the commands in
+ACTIONS of lib/gh_posts.py send (`gh pr|issue|discussion|release|gist|repo|
+label|variable|project|agent-task|api`), and the files, redirected files and
+heredocs they read, against the content patterns of lib/ccguard_content.py.
+Text the shell would produce by command substitution (`$(...)` or backticks
+outside single quotes) and stdin from a pipe cannot be read first and are denied;
 `--body "$(cat <<'EOF' ... EOF)"` is read from the heredoc, and stdin from
 the post's own heredoc or a plain `cat <<EOF |` before it. A gh post
-wrapped in another command is denied. `gh release create` (a tag),
+wrapped in another command is denied. `gh release create` (a tag) and `upload`,
 `gh repo sync`, `gh alias set`, and `gh api` writes to refs, contents,
 merges and releases (REST, or GraphQL ref and merge mutations) are denied:
 they change a repository the way a push would. `gh pr merge` is left to the
@@ -72,7 +72,8 @@ sys.path.insert(0, os.path.join(os.path.dirname(os.path.abspath(__file__)), "lib
 import gh_wrapper  # noqa: E402
 import git_hooks  # noqa: E402
 from ccguard_content import Deny, gh_wrapper_enabled, git_out, set_budget  # noqa: E402
-from gh_posts import MAX_FILE, check_texts, gh_subcommand, read_post, writes  # noqa: E402
+from gh_posts import (GROUPS, MAX_FILE, OTHER_NAMES, check_texts, gh_subcommand,  # noqa: E402
+                      names_repository_in_variable, read_post, writes)
 
 GIT_HOOKS = git_hooks.TARGET
 MAX_DEPTH = 3
@@ -299,7 +300,7 @@ def segments(command):
                         piped = tok.strip() in ("|", "|&")
                     words, inputs, stdin, target = [], [], None, None
             continue
-        if tok:
+        if tok or words:  # an empty word is the value of an option, or skipped by gh
             words.append(tok)
     if words:
         yield Segment(words, inputs, stdin, piped, len(command) + 1)
@@ -445,8 +446,8 @@ def check_gate_active(dirs):
 
 HOW_TO_POST = ("Write the text to a file in an earlier, separate call, then pass its absolute "
                "path written out, without a variable.")
-GH_WRAPPED = re.compile(r"(^|[\s;&|(`$'\"])gh\s+(pr|issue|release|gist|api|repo|label|"
-                        r"variable|project|alias)\b")
+GH_WRAPPED = re.compile(r"(^|[\s;&|(`$'\"/])gh\s+((-\S+\s+([^\s-]\S*\s+)?)|(\"\"|'')\s+){0,8}(%s)\b"
+                        % "|".join(sorted({*GROUPS, *OTHER_NAMES}, key=len, reverse=True)))
 
 
 # in_force: the gh wrapper runs as `gh` in this session. sees: it surely does for the gh
@@ -524,7 +525,7 @@ def runs_next(before):
 def leaves_shell(cmd):
     """Whether the command surely changes nothing in the shell that runs it."""
     if cmd[0] in DECLARES:  # what `export $(cat .env)` sets is not known
-        return all(re.fullmatch(r"-\w+|\w+(=.*)?", w, re.S) for w in cmd[1:])
+        return all(re.fullmatch(r"-\w+|(\w+(=.*)?)?", w, re.S) for w in cmd[1:])
     if cmd[0] in ("[", "[[", "for", "select"):  # a command may follow without a `;`
         return cmd[-1] in ("]", "]]") if cmd[0][0] == "[" else not {"do", "{"} & set(cmd)
     return cmd[0] in LEAVES_SHELL or bool(re.fullmatch(r"[\w.~+@%-]*/[\w./+@%-]*", cmd[0]))
@@ -547,7 +548,7 @@ def stop_leaving():
 def check_gh(cwd, args, inputs, bodies, stdin_read, assigns, substituted):
     """`bodies`: every heredoc of the command, all checked, since one may rewrite a file
     this post reads. `stdin_read`: stdin is one of them, or one of the files `inputs`."""
-    post = read_post(args)
+    post = read_post(args, cwd)
     if not post:
         return
     group, texts, files = post.group, post.texts, [*inputs, *post.files]
@@ -576,7 +577,14 @@ def check_gh(cwd, args, inputs, bodies, stdin_read, assigns, substituted):
                    "The gate reads the file before this command runs.")
             leave(f"Cannot read `{path}`, which `gh {group}` would post. {why} "
                   + HOW_TO_POST)
-    check_texts(post, texts, cwd, assigns.get("GH_REPO"))
+    gh_repo = assigns.get("GH_REPO")
+    try:
+        check_texts(post, texts, cwd, gh_repo)
+    except Deny as e:
+        if not names_repository_in_variable(post, cwd, gh_repo):
+            raise
+        leave(f"{e} The gate does not expand the variable that names where it goes, so it "
+              "takes that for a public place. Write the number, URL or repository out.")
 
 
 # --------------------------------------------------------------------- main
