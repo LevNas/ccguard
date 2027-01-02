@@ -15,17 +15,23 @@ through.
   identifiers were let through to another one. The same for `gh repo edit <repo>`,
   `gh repo create`, `gh project`, `gh variable set --org`, and `GH_REPO` next to a `gh api`
   endpoint that names a repository.
-- Options before the action or the group: `gh pr -R <repo> comment`, `gh -R <repo> pr comment`.
+- **A destination in a shell variable is unknown** to the text check, so nothing is exempt there.
+  `gh pr comment "$URL"` was taken for a post to `origin`.
+- Options before the action or the group: `gh pr -R <repo> comment`, `gh -R <repo> pr comment`,
+  `gh repo -h <url> create`. Empty words there, which gh skips: `gh pr "" comment`.
+- An empty value was dropped by the text check, and the option after it read as the value:
+  `gh pr edit 1 -m '' -b "<text>"`.
 - Other names of an action: `gh pr new`, `gh issue new`, `gh gist new`, `gh repo new`.
 - Short options joined into one word: `gh pr create -dF <file>`, `gh pr review 1 -ab "<text>"`,
   `gh api -if body="<text>"`. The last was also taken for a read.
 - An option that takes a value in one command and none in another no longer hides what follows:
   `gh gist create -p <file>` was not checked without the wrapper.
 - Texts that were not read: `gh project item-edit --text` and `--value`, the name of a label,
-  repository or gist file, `--add-topic`, `gh release edit --tag`.
+  repository or gist file (also that of `gh gist edit --add`), `--add-topic`,
+  `gh release edit --tag`.
 - Files that were not read: `--attach` (and its `#<text>`) and `--recover`. Without the wrapper
   also `gh variable set --env-file`, and the stdin that `gh gist create` and `gh variable set`
-  read when they name no file or text.
+  read when they name no file or text, or an empty one.
 - `gh` by its path inside another command: `bash -ec '/usr/bin/gh pr comment ...'`.
 - `gh gist edit <id> ...` was denied without the wrapper, its id taken for a file.
 
@@ -50,15 +56,16 @@ through.
   message differs from 0.4.0; with the wrapper in force, no verdict of 3,766 does. The texts and
   files read from the 317 gh calls among the past commands are the same.
 - 40,000 random argument lists made from the table of the 36 posts: no text or file is missed.
-  0.4.0 did not take about 25,800 of them for a post, and missed a text or file in over 3,000
-  more.
+  0.4.0 did not take about 26,000 of them for a post, and missed a text or file in over 4,000
+  more. In 40,000 others the destination is the one gh would take.
 
 ### Known
 - Not checked: the inputs of `gh workflow run`, `gh secret set`, keys, `gh pr update-branch`,
   aliases and extensions you have added to gh.
 - `--template` of `gh pr create` and `gh issue create` is the name of a template, not a file, so
   only the name is checked. 0.4.0 listed it as a file.
-- A URL in a shell variable is seen only by the wrapper.
+- Without `-R` and the like, gh posts to the remote `upstream` if there is one, or to the one
+  chosen with `gh repo set-default`; ccguard looks at `origin`. As before.
 - `--attach` of a file over 20 MB is denied, like any file too large to check.
 - `gh release create --help` and the like are denied too.
 - Forms 10 to 17 of #7 are as before. Not tried on macOS, or with Claude's PowerShell tool.

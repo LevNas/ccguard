@@ -5,7 +5,7 @@ gh wrapper (gh-wrapper/gh), which has them as the shell expanded them. What only
 the two can know (substitutions, heredocs, stdin) stays with it.
 
 The table below says what is NOT sent; everything else is checked. An option or argument
-left out of it is then checked for nothing, not let through. tests/check_gh_flags.py
+left out of it is therefore checked too, if only without need. tests/check_gh_flags.py
 compares the table with the gh that is installed.
 """
 
@@ -27,8 +27,9 @@ Action = namedtuple("Action", "texts files attach unsent bools fields args")
 
 
 def _action(texts="", files="", attach="", unsent="", bools="", fields="", args="target"):
-    return Action(*(frozenset(v.split()) for v in (texts, files, attach, unsent)),
-                  frozenset(bools.split()) | {"--help"}, frozenset(fields.split()), args.split())
+    texts, files, attach, unsent, bools, fields = (
+        frozenset(v.split()) for v in (texts, files, attach, unsent, bools, fields))
+    return Action(texts, files, attach, unsent, bools | {"--help", "-h"} - texts, fields, args.split())
 
 
 _BODY = "-b --body"
@@ -84,7 +85,8 @@ ACTIONS = {
         f"{_TITLE} -n --notes --tag", "-F --notes-file", unsent=f"{_REPO} --target --discussion-category",
         bools="--draft --latest --prerelease --verify-tag"),
     ("gist", "create"): _action("-d --desc -f --filename", bools="-p --public -w --web", args="file"),
-    ("gist", "edit"): _action("-d --desc", "-a --add", unsent="-f --filename -r --remove", args="target file"),
+    # -a: a file here, or its name in the gist when another file is given; see read_post.
+    ("gist", "edit"): _action("-d --desc", unsent="-a --add -f --filename -r --remove", args="target file"),
     ("gist", "rename"): _action(args="target unsent text"),
     ("repo", "create"): _action(
         "-d --description -h --homepage",
@@ -130,17 +132,19 @@ REFUSED = {
 GROUPS = {group for group, _ in {**ACTIONS, **REFUSED}}
 OTHER_NAMES = {"agent": "agent-task", "agents": "agent-task", "agent-tasks": "agent-task"}  # of a group
 NO_REPOSITORY = {("repo", "create"), *(a for a in ACTIONS if a[0] == "project")}
-LOOK = 64  # words looked at for the group and the action
+SAME = {"-R": "--repo", "-o": "--org", "-a": "--add"}  # two names of one option, so that the last one counts
+LOCATED = {"pr", "issue", "discussion", "repo"}  # groups whose target may be in another repository
+UNEXPANDED = re.compile(r"[$`]")  # in what the shell has not expanded yet
 API_WRITES = re.compile(r"(^|/)repos/[^/]+/[^/]+/(git/|contents/|merges|branches/|releases|"
                         r"tags|pulls/\d+/merge|merge-upstream)")
 GRAPHQL_WRITES = re.compile(r"\b(createRef|updateRefs?|deleteRef|mergePullRequest|mergeBranch|"
                             r"createCommitOnBranch|enablePullRequestAutoMerge|"
                             r"updatePullRequestBranch)\b")
-IN_URL = re.compile(r"https?://([^/\s]+)/([^/\s]+)/([^/\s?#]+)")
+IN_URL = re.compile(r"https?://([^/\s]+)/([^/\s]+)/([^/\s?#]+)", re.I)
 
 
 # texts: (option, value) pairs. files: the paths it reads, "-" for stdin. targets: what it
-# is about, as given. values: those of the other options, the last one of each.
+# is about, as given. values: those of the other options by long name, the last of each.
 Post = namedtuple("Post", "group action texts files targets values")
 
 
@@ -148,12 +152,15 @@ def _command(args):
     """((group, action), index of each word of it in args), or (None, []). Options may come
     before these words; gh takes the word after one it does not know here for its value."""
     names, at, i = [], [], 0
-    while i < min(len(args), LOOK):
+    while i < len(args):
         a = args[i]
         if a == "--":
             break
+        if not a:
+            i += 1
+            continue
         if a.startswith("-"):
-            alone = a in ("-h", "--help", "--version") or "=" in a or (a[1:2] != "-" and len(a) != 2)
+            alone = a in ("--help", "--version") or "=" in a or (a[1:2] != "-" and len(a) != 2)
             i += 1 if alone else 2
             continue
         names.append(OTHER_NAMES.get(a, a) if not names else a)
@@ -187,7 +194,7 @@ def split_attached(value, cwd):
 
 def _parse(action, args):
     """[(option, value)] in order; an argument without an option has None for the option,
-    and an option without a value has None for the value."""
+    and an option without a value has None for the value (`--draft=false` is then the option)."""
     takes = action.texts | action.files | action.attach | action.unsent | action.fields
     found, i = [], 0
     while i < len(args):
@@ -202,7 +209,7 @@ def _parse(action, args):
         if a.startswith("--"):
             name, given, value = a.partition("=")
             if name in action.bools:
-                found.append((name, None))
+                found.append((a, None))
             elif given:
                 found.append((name, value))
             else:
@@ -297,14 +304,18 @@ def read_post(args, cwd="."):
         elif name in action.attach:
             attach(name, value)
         elif name in action.unsent:
-            values[name] = value
+            values[SAME.get(name, name)] = value
         else:
             texts.append((name, value))
 
+    if sub == ("gist", "edit") and values.get("--add"):
+        texts.append(("file name", os.path.basename(values["--add"])))
+        files = files if any(files) else [values["--add"]]
     named = {k for k, _ in options}
-    if (sub == ("gist", "create") and not files) or (
-            sub == ("variable", "set") and not files and not named & {"-b", "--body"}):
-        files.append("-")  # read without being asked to
+    help_only = named & {"-h", "--help"} and not any(k and k.startswith("--help=") for k in named)
+    if not help_only and not any(files) and (sub == ("gist", "create") or (
+            sub == ("variable", "set") and not any(v for k, v in options if k in ("-b", "--body")))):
+        files = ["-"]  # read without being asked to
     if sub[0] == "api" and API_WRITES.search((targets or [""])[0]) and _method(action, options) != "GET":
         raise Deny("This `gh api` call changes refs, contents, merges or releases of a "
                    "repository, the way a push would. Leave it to the user.")
@@ -312,14 +323,11 @@ def read_post(args, cwd="."):
 
 
 def destinations(post, cwd, gh_repo=None):
-    """Where a post goes, each as host/owner/repository or a remote's URL. "" = unknown, so
-    nothing is exempt there. `gh_repo`: a GH_REPO set for this command."""
-    def value(*names):
-        return next((post.values[n] for n in names if post.values.get(n)), None)
-
+    """Where a post goes, each as host/owner/repository or a remote's URL. "" = unknown, and
+    so is one with a variable in it. `gh_repo`: a GH_REPO set for this command."""
     if post.group == "gist":
         return ["gist.github.com"]
-    if (post.group, post.action) in NO_REPOSITORY or value("-o", "--org"):
+    if (post.group, post.action) in NO_REPOSITORY or post.values.get("--org"):
         return [""]
     if post.group == "api":
         endpoint = (post.targets or [""])[0]
@@ -327,17 +335,22 @@ def destinations(post, cwd, gh_repo=None):
         if m:
             return [f"github.com/{m.group(1)}/{m.group(2)}"]
         if not re.match(r"/?repos/\{owner\}/\{repo\}", endpoint):
-            return [""]  # graphql, user, orgs, ...
-    urls = [IN_URL.match(t) for t in post.targets]
-    found = ["/".join(m.groups()) for m in urls if m]
+            return [endpoint if UNEXPANDED.search(endpoint) else ""]  # graphql, user, orgs, ...
+    targets = post.targets if post.group in LOCATED else []
+    urls = [IN_URL.match(t) or UNEXPANDED.search(t) and t for t in targets]  # a variable may be a URL
+    found = [u if isinstance(u, str) else "/".join(u.groups()) for u in urls if u]
     if found and all(urls):
         return found
-    repo = value("-R", "--repo") or gh_repo or os.environ.get("GH_REPO")
+    repo = post.values.get("--repo") or gh_repo or os.environ.get("GH_REPO")
     if (post.group, post.action) == ("repo", "edit") and post.targets:
         repo = post.targets[0]
     if repo:
         return [*found, repo if repo.count("/") >= 2 else f"github.com/{repo}"]
     return [*found, git_out(cwd, "remote", "get-url", "origin") or ""]
+
+
+def names_repository_in_variable(post, cwd, gh_repo=None):
+    return any(UNEXPANDED.search(d) for d in destinations(post, cwd, gh_repo))
 
 
 def check_texts(post, texts, cwd, gh_repo=None):
@@ -348,7 +361,7 @@ def check_texts(post, texts, cwd, gh_repo=None):
             raise Deny("This GraphQL mutation changes refs or merges pull requests, the way a "
                        "push would. Leave it to the user.")
     for destination in dict.fromkeys(destinations(post, cwd, gh_repo)):
-        patterns = content_patterns(destination)
+        patterns = content_patterns("" if UNEXPANDED.search(destination) else destination)
         for where, text in texts:
             label = first_hit(text, patterns)
             if label:

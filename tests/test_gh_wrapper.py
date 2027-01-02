@@ -285,6 +285,12 @@ def test_destination(e):
 ARGUMENTS = {
     "options before the action": 'gh pr -R o/r comment 1 -b "$(cat body.md)"',
     "options before the group": "gh -R o/r pr comment 1 --body-file body.md",
+    "a value before the action": 'gh repo -h https://x.example create o/x --public -d "$(cat body.md)"',
+    "an empty word before the action": 'E=; gh pr "$E" comment -b "$(cat body.md)"',
+    "a file with another name in the gist": "gh gist edit 0123abcd -a new.md body.md",
+    "the name of a file in the gist": 'gh gist edit 0123abcd -a "$(cat body.md)" a.png',
+    "a variable from stdin, its file empty": "cat body.md | gh variable set NAME -f \"\"",
+    "a variable from stdin, its text empty": "cat body.md | gh variable set NAME -b \"\"",
     "another name of the action": 'gh pr new -t x -b "$(cat body.md)"',
     "another name of gist create": "cat body.md | gh gist new -",
     "a gist from stdin, not named": "cat body.md | gh gist create",
@@ -328,6 +334,10 @@ def test_destination_in_the_arguments(e):
             ("origin", "gh pr comment 1 -b secret-handle", True),
             ("a URL", 'U=https://github.com/o/public/pull/1; gh pr comment "$U" -b secret-handle', False),
             ("a URL of a skipped one", "gh pr comment https://github.com/someone/private/pull/2 -b secret-handle", True),
+            ("the last of -R and --repo", 'A=someone/private B=o/public; '
+             'gh pr comment 1 -R "$A" --repo "$B" -b secret-handle', False),
+            ("a skipped one in a variable", 'A=someone/private; gh pr comment 1 -R "$A" -b secret-handle', True),
+            ("a number in a variable", 'N=1; gh pr comment "$N" -b secret-handle', True),
             ("a new repository", "gh repo create o/x --public -d secret-handle", False),
             ("a project", "gh project create --owner o --title secret-handle", False)):
         proc, calls = e.run(cmd)

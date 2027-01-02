@@ -78,17 +78,20 @@ affected. A command that pushes and may also write to the hooks is denied by its
 since the rewrite runs before it; push as a separate command.
 
 **gh posts — PreToolUse.** gh has no hook, so the text it would post is checked before the
-command runs: what `gh pr|issue|discussion|release|gist|repo|label|variable|project|agent-task`
-create, edit or comment, `gh api` fields, and the files and heredocs they read. The arguments
-are read the way gh reads them (options before the action, `-dF <file>`, `gh pr new`), and all
-of them are checked but those known to stay here or to name something that exists: a path, a
-branch, a label to add, a `--jq` filter. Text that cannot be read first — stdin from a pipe, `$(...)`, backticks,
-a file that is not there yet, a path in a shell variable — is denied, as is a gh post wrapped
-in another command. What works: write the text to a file in an earlier call, then pass its
+command runs: what is sent by the commands that write something (create, edit, comment, review,
+close, merge, rename, set, ...) of
+`gh pr|issue|discussion|release|gist|repo|label|variable|project|agent-task`, `gh api` fields,
+and the files and heredocs they read. The arguments are read the way gh reads them (options
+before the action, `-dF <file>`, `gh pr new`), and all of them are checked but those known to
+stay here or to name something that exists: a path, a branch, a label to add, a `--jq` filter.
+Text that cannot be read first — stdin from a pipe, `$(...)`, backticks, a file that is not
+there yet, a path in a shell variable — is denied, as is a gh post wrapped in another command. What works: write the text to a file in an earlier call, then pass its
 absolute path written out. Stdin is read from the post's own heredoc, a plain
-`cat <<'EOF' |` before it, or `< file`. The destination comes from a URL in the arguments, `-R`,
-`GH_REPO`, the `gh api` endpoint or gist, else `origin`; for a project or a new repository it
-is unknown, and nothing is exempt. Command substitution is denied only
+`cat <<'EOF' |` before it, or `< file`. The destination is a URL in the arguments, the
+repository given to `gh repo edit`, the last `-R`, `GH_REPO`, the `gh api` endpoint or the
+gist site, else `origin`. It is unknown, so nothing is exempt, for a project, a new
+repository, a variable of an organization, a `gh api` endpoint outside `repos/`, and one
+given in a shell variable. Command substitution is denied only
 where the shell would expand it (not inside single quotes), and
 `--body "$(cat <<'EOF' … EOF)"` is read from its heredoc. `gh release create` and `upload`,
 `gh repo sync`, `gh alias set` and `gh api` writes to refs, contents, merges and releases

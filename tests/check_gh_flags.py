@@ -61,7 +61,7 @@ def main():
                 if n not in (with_value if takes else read.bools):
                     problems.append(f"{name}: {n} {'takes a value' if takes else 'takes no value'} in gh")
         problems += [f"{name}: gh has no {n}" for n in sorted((with_value | read.bools) - known)
-                     if n not in ("--help", "-R", "--repo")]
+                     if n not in ("--help", "-h", "-R", "--repo")]
     for name, (options, names) in commands.items():
         known = gh_subcommand(name.split())
         for other in names:
