@@ -414,6 +414,70 @@ def test_finding_the_real_gh(e):
           (proc.returncode, proc.stderr))
 
 
+@in_env
+def test_wrappers_of_other_versions(e):
+    """A plugin update in a session that goes on leaves the wrapper of the version before on
+    PATH, after the new one. What the new one lets through must not be judged by the old one."""
+    with open(os.path.join(ROOT, ".claude-plugin", "plugin.json")) as f:
+        mine = json.load(f)["version"]
+    major, minor, patch = map(int, mine.split("."))
+
+    def other(name, verdict, plugin=None):
+        """A copy of this version that, as another version may, decides otherwise."""
+        hooks = os.path.join(e.base, name, "hooks")
+        shutil.copytree(os.path.join(ROOT, "hooks"), hooks)
+        os.mkdir(os.path.join(e.base, name, ".claude-plugin"))
+        with open(os.path.join(e.base, name, ".claude-plugin", "plugin.json"), "w") as f:
+            f.write(json.dumps({"name": "ccguard", "version": name}) if plugin is None else plugin)
+        with open(os.path.join(hooks, "lib", "gh_posts.py"), "a") as f:
+            f.write(f"\n\ndef check_texts(*args):\n    {verdict}\n")
+        return os.path.join(hooks, "gh-wrapper")
+    deny = 'raise Deny("by the other version")'
+    strict, loose = other("0.0.1", deny), other("0.0.2", "pass")
+    newer = other(f"{major}.{minor}.{patch + 10}", deny)  # as text, 0.5.12 is before 0.5.2
+    unclear = {"the same version": other("same", deny, json.dumps({"name": "ccguard", "version": mine})),
+               "a version that is no number": other("beta", deny, '{"name": "ccguard", "version": "0.0.1-beta"}'),
+               "no version": other("none", deny, '{"name": "ccguard"}'),
+               "no JSON": other("broken", deny, "{"), "a list": other("list", deny, "[]"),
+               "another plugin": other("foreign", deny, '{"name": "other", "version": "0.0.1"}')}
+    link = os.path.join(e.base, "link")
+    os.symlink(strict, link)
+    clean, private = "gh pr comment 1 -b clean", 'T=secret-handle; gh pr comment 1 -b "$T"'
+    for name, cmd, order, by in (
+            ("the other version does deny, when it is first", clean, [strict, WRAPPER_DIR], "the other version"),
+            ("a stricter one after it", clean, [WRAPPER_DIR, strict], None),
+            ("two of them after it", clean, [WRAPPER_DIR, strict, loose, strict], None),
+            ("one after it by a symbolic link", clean, [WRAPPER_DIR, link], None),
+            ("a newer one after it", clean, [WRAPPER_DIR, newer], "the other version"),
+            ("a newer one after an older one", clean, [WRAPPER_DIR, strict, newer], "the other version"),
+            *((f"one after it with {k}", clean, [WRAPPER_DIR, v], "the other version") for k, v in unclear.items()),
+            ("one after the real gh", clean, [WRAPPER_DIR, e.bin, strict], None),
+            ("a looser one after it: still denied by this one", private, [WRAPPER_DIR, loose], "private pattern"),
+            ("a looser one before it: still denied by this one", private, [loose, WRAPPER_DIR], "private pattern")):
+        proc, calls = e.run(cmd, PATH=":".join([*order, e.bin]))
+        check(f"other versions on PATH: {name}", (len(calls) == 1 and not proc.returncode) if by is None
+              else (not calls and by in proc.stderr), (proc.returncode, proc.stderr, calls))
+    os.remove(os.path.join(e.data, "ccguard", "gh-wrapper", "s-1"))
+    e.run("gh pr view 1", PATH=f"{loose}:{WRAPPER_DIR}:{e.bin}")
+    check("other versions on PATH: the first one is recorded, not this one",
+          record(e) == os.path.join(loose, "gh"), record(e))
+    os.remove(os.path.join(e.bin, "gh"))
+    for name in ("gh-wrapper", "hooks/gh-wrapper"):
+        folder = os.path.join(e.base, "own", name)
+        os.makedirs(folder)
+        e.fake(folder)
+        proc, calls = e.run(clean, PATH=f"{WRAPPER_DIR}:{folder}:{e.bin}")
+        check(f"a real gh in a folder named {name} is used", len(calls) == 1, (proc.returncode, proc.stderr))
+    beside = os.path.join(os.path.dirname(strict), "bin")
+    os.mkdir(beside)
+    e.fake(beside)
+    proc, calls = e.run(clean, PATH=f"{WRAPPER_DIR}:{beside}:{e.bin}")
+    check("a real gh beside the wrapper of an older version is used", len(calls) == 1, (proc.returncode, proc.stderr))
+    proc, calls = e.run("gh pr view 1", PATH=f"{WRAPPER_DIR}:{strict}:{e.bin}")
+    check("no real gh, only another version: 127 and a message",
+          proc.returncode == 127 and "no other gh" in proc.stderr, (proc.returncode, proc.stderr))
+
+
 def record(e, session="s-1"):
     path = os.path.join(e.data, "ccguard", "gh-wrapper", session)
     if not os.path.exists(path):

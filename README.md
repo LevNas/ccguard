@@ -119,6 +119,10 @@ substitutions then work, because there is nothing left to guess.
   process: run `/compact` there, or start a new session. To see whether the wrapper is in
   place, look at the first line of `whence -a gh` (zsh) or `type -a gh` (bash) in Claude's
   shell: it ends in `hooks/gh-wrapper/gh`. Until then the command text is checked as above.
+- **Nor does it pick up an update of ccguard.** Until the session resumes or is compacted, the
+  wrapper of the version before goes on checking posts. That first line then ends in
+  `hooks/gh-wrapper/gh` as well, so look at the version in the path. Afterwards the old one stays on `PATH`
+  behind the new one, which passes over it (since 0.5.2).
 - **It is used only when it is seen to work.** The wrapper records that it ran in this
   session. Without that record the command text is checked as above, so the first `gh` after
   a session starts, resumes or is compacted still follows those rules.
