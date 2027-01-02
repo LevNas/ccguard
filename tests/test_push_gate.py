@@ -954,6 +954,133 @@ def test_gh_destination_of_api():
          "GH_REPO=someone/private gh api repos/o/public/issues -f body=secret-handle", 2, gh_setup(skip=SKIP_ORIGIN))
 
 
+PRIVATE, PUBLIC = "https://github.com/someone/private.git", "https://github.com/o/public.git"
+
+
+def remotes(named, resolved=(), push=(), body=""):
+    """A repository with these remotes (name: URL), and what `gh repo set-default` recorded."""
+    def setup(repo):
+        gh_setup(body, skip=[r"someone/private", r"someone/other"])(repo)
+        repo.git(repo.work, "remote", "remove", "origin")
+        for name, url in named.items():
+            repo.git(repo.work, "remote", "add", name, url)
+        for name, url in dict(push).items():
+            repo.git(repo.work, "remote", "set-url", "--push", name, url)
+        for name, value in dict(resolved).items():
+            repo.git(repo.work, "config", f"remote.{name}.gh-resolved", value)
+    return setup
+
+
+def test_gh_current_repository():
+    """Where gh posts when nothing names a repository. The choices are those of gh 2.108.0,
+    asked with `gh api 'repos/{owner}/{repo}' --jq .full_name` in such repositories."""
+    both = {"origin": PRIVATE, "upstream": PUBLIC}
+    other = {"origin": PRIVATE, "fork": PUBLIC}
+    for name, setup, expected in (
+            ("origin alone", remotes({"origin": PRIVATE}), 0),
+            ("upstream before origin", remotes(both), 2),
+            ("upstream in capitals", remotes({"origin": PRIVATE, "UpStream": PUBLIC}), 2),
+            ("github before origin", remotes({"origin": PRIVATE, "github": PUBLIC}), 2),
+            ("upstream before github", remotes({"github": PUBLIC, "origin": PUBLIC, "upstream": PRIVATE}), 0),
+            ("origin before any other", remotes(other), 0),
+            ("another one chosen", remotes(other, {"fork": "base"}), 2),
+            ("origin chosen over upstream", remotes(both, {"origin": "base"}), 0),
+            ("a repository chosen by name", remotes({"origin": PRIVATE}, {"origin": "o/public"}), 2),
+            ("a skipped repository chosen by name", remotes({"origin": PUBLIC}, {"origin": "someone/private"}), 0),
+            ("the same with a host", remotes({"origin": PUBLIC}, {"origin": "github.com/someone/private"}), 0),
+            ("two chosen, upstream counts", remotes(both, {"origin": "base", "upstream": "base"}), 2),
+            ("two chosen, upstream is skipped", remotes({"origin": PUBLIC, "upstream": PRIVATE},
+                                                        {"origin": "base", "upstream": "base"}), 0),
+            ("upstream is skipped, origin is public", remotes({"origin": PUBLIC, "upstream": PRIVATE}), 0),
+            ("upstream is a path", remotes({"origin": PRIVATE, "upstream": "/srv/git/public.git"}), 0),
+            ("upstream has three parts", remotes({"origin": PRIVATE, "upstream": "https://github.com/a/b/c.git"}), 0),
+            ("upstream is fetched from a path and pushed to a public one",
+             remotes({"origin": PRIVATE, "upstream": "/srv/git/x.git"}, push={"upstream": PUBLIC}), 2),
+            ("upstream is public and pushed to a skipped one", remotes(both, push={"upstream": PRIVATE}), 2),
+            ("upstream by ssh", remotes({"origin": "git@github.com:someone/private.git",
+                                         "upstream": "git@github.com:o/public.git"}), 2),
+            ("the same the other way round", remotes({"origin": "ssh://git@github.com:22/o/public.git",
+                                                      "upstream": "git@github.com:someone/private.git"}), 0),
+            ("www. is the same host", remotes({"origin": "https://www.github.com/someone/private", "fork": PUBLIC}), 0),
+            ("no remote", remotes({}), 2)):
+        for cmd in ("gh pr comment 1 -b TEXT", "gh api 'repos/{owner}/{repo}/issues' -f body=TEXT"):
+            err = case(f"{'denied' if expected else 'allowed'}: {name}: {cmd}", cmd.replace("TEXT", "secret-handle"),
+                       expected, setup)
+            check(f"names no remote: {name}", "public" not in err.replace("a public place", "") and "someone" not in err, err)
+
+
+def test_gh_current_repository_chosen_by_name():
+    """A repository chosen by name reads like one given with -R: host/owner/repository."""
+    for value in ("someone/private", "github.com/someone/private"):
+        def setup(repo):
+            remotes({"origin": PUBLIC}, {"origin": value})(repo)
+            repo.config(private=[r"secret-handle"], skip=[r"^github\.com/someone/private$"])
+        case(f"allowed: {value}", "gh pr comment 1 -b secret-handle", 0, setup)
+
+
+def test_gh_current_repository_in_doubt():
+    """What ccguard cannot tell apart: every repository gh may take has to be skipped."""
+    private, public = "https://ghe.example/someone/private.git", "https://ghe.example/o/public.git"
+    for name, setup, expected in (
+            # gh leaves out the hosts it is not logged in to, and its login is not read here
+            ("two hosts, origin is public", remotes({"origin": PUBLIC, "upstream": private}), 2),
+            ("two hosts, upstream is public", remotes({"origin": PRIVATE, "upstream": public}), 2),
+            ("two hosts, the one chosen is skipped",
+             remotes({"origin": PUBLIC, "upstream": private}, {"upstream": "base"}), 2),
+            ("two hosts, a public one chosen by name",
+             remotes({"origin": PRIVATE, "upstream": private}, {"upstream": "o/public"}), 2),
+            ("two hosts, both skipped", remotes({"origin": PRIVATE, "upstream": private}), 0),
+            ("an ssh alias", remotes({"origin": PRIVATE, "upstream": "git@work:o/public.git"}), 2),
+            # gh does not say which of these comes first
+            ("no known name, one is public", remotes({"a": PRIVATE, "b": PUBLIC}), 2),
+            ("no known name, the other is public", remotes({"a": PUBLIC, "b": PRIVATE}), 2),
+            ("no known name, the same repository twice, one chosen",
+             remotes({"a": PRIVATE, "b": PRIVATE}, {"b": "base"}), 0),
+            ("no known name, both skipped", remotes({"a": PRIVATE, "b": "https://github.com/someone/other"}), 0)):
+        case(f"{'denied' if expected else 'allowed'}: {name}", "gh pr comment 1 -b secret-handle", expected, setup)
+
+
+def test_gh_current_repository_of_a_command():
+    both = {"origin": PRIVATE, "upstream": PUBLIC}
+    chosen = remotes(both, {"origin": "base"})
+    case("denied: gh variable does not look at the one chosen", "gh variable set NAME -b secret-handle", 2, chosen)
+    case("allowed: gh label does", "gh label create secret-handle", 0, chosen)
+    case("denied: gh variable, should a later gh look at it", "gh variable set NAME -b secret-handle", 2,
+         remotes({"origin": PRIVATE, "fork": PUBLIC}, {"fork": "base"}))
+    case("denied: gh repo edit does not look at GH_REPO", "GH_REPO=someone/private gh repo edit -d secret-handle", 2,
+         remotes({"origin": PUBLIC}))
+    case("allowed: the same where origin is skipped", "GH_REPO=o/public gh repo edit -d secret-handle", 0,
+         remotes({"origin": PRIVATE}))
+    case("allowed: gh repo rename does", "GH_REPO=someone/private gh repo rename secret-handle", 0,
+         remotes({"origin": PUBLIC}))
+    for cmd in ("gh pr comment 1 -R someone/private -b TEXT", "GH_REPO=someone/private gh pr comment 1 -b TEXT",
+                "gh pr comment https://github.com/someone/private/pull/1 -b TEXT"):
+        case(f"allowed: named, whatever upstream is: {cmd}", cmd.replace("TEXT", "secret-handle"), 0, remotes(both))
+    case("denied: a number next to a URL is one of upstream", "gh issue edit 1 "
+         "https://github.com/someone/private/issues/2 -t secret-handle", 2, remotes(both))
+
+
+def test_gh_current_repository_says_what_to_do():
+    both = {"origin": PRIVATE, "upstream": PUBLIC}
+    for name, cmd, setup, hint in (
+            ("-R", "gh pr comment 1 -b secret-handle", remotes(both), "`-R <owner>/<repo>`"),
+            ("the argument of gh repo edit", "gh repo edit -d secret-handle", remotes(both), "`gh repo edit <owner>/<repo>`"),
+            ("the endpoint of gh api", "gh api 'repos/{owner}/{repo}/issues' -f body=secret-handle", remotes(both),
+             "`repos/<owner>/<repo>/")):
+        err = case(f"denied: {name}", cmd, 2, setup)
+        check(f"says to use {name}", hint in err and "upstream" in err, err)
+        check(f"says that the choice comes first: {name}", "the one chosen with `gh repo set-default`, else" in err, err)
+    err = case("denied: gh variable, origin chosen", "gh variable set NAME -b secret-handle", 2, remotes(both, {"origin": "base"}))
+    check("says that the choice does not count for gh variable", "whatever was chosen with `gh repo set-default`" in err
+          and "else `upstream`" not in err and "`-R <owner>/<repo>`" in err, err)
+    for name, cmd, setup in (
+            ("one remote", "gh pr comment 1 -b secret-handle", remotes({"origin": PUBLIC})),
+            ("-R", "gh pr comment 1 -R o/public -b secret-handle", remotes(both)),
+            ("a token, denied everywhere", f"gh pr comment 1 -b {TOKEN}", remotes(both))):
+        err = case(f"denied: {name}", cmd, 2, setup)
+        check(f"no word on remotes: {name}", "upstream" not in err, err)
+
+
 # Posts that 0.4.0 did not know.
 NEW_POSTS = (
     "gh discussion create -t x -c General -b H", "gh discussion create -t H", "gh discussion comment 1 -F body.md",
