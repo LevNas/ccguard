@@ -11,9 +11,10 @@ gate runs:
   only when it is 1) or the environment around git, overriding HOME /
   XDG_CONFIG_HOME / GIT_CONFIG_* around a push, `git send-pack`, a push
   through sudo, and writes to the ccguard config, plugin or gh wrapper records.
-  git started by another command (`timeout 60 git ...`) is judged the same. The
-  first two are also denied by their text alone, heredoc bodies and comments
-  aside, since the parser here does not see every command the shell runs;
+  git started by another command (`timeout 60 git ...`) is judged the same.
+  `git push --no-verify` and writing core.hooksPath are also denied by their
+  text alone, since the parser here does not see every command the shell runs.
+  Left out of that are heredoc bodies, and comments outside parentheses;
 - before every Bash command, rewrites the ccguard git hooks where they
   differ from this version's text (lib/git_hooks.py), and denies that one
   command unless the only difference was the gate path in pre-push or the
@@ -438,8 +439,14 @@ KEY_OF_OPTION = re.compile(r"\s(-c|--config-env)[\s='\"]*(core\.)?$", re.I)
 CONFIG_SETS = re.compile(r"\s(--unset(-all)?|--add|--replace-all|set|unset)\s")
 CONFIG_READS = re.compile(r"\s(--get[\w-]*|--list|-l|get|list)\s")
 # A value after the key; not a redirection, a comment, or the end of a substitution.
-CONFIG_VALUE = re.compile(r"[ \t]+(?!\d*[<>])[^\s#)`]")
+CONFIG_VALUE = re.compile(r"[ \t]+(?!\d*[<>]|&>)[^\s#)`]")
 QUOTED_VALUE = re.compile(r"\\?['\"]" + CONFIG_VALUE.pattern)
+
+
+# A heredoc sign that may be none: after a `#` on its line, or right before a closing quote or
+# the end of an arithmetic expression.
+NOT_A_HEREDOC = re.compile(r"(?m)(?:(?:^|(?<=[\s;&|(]))#.*?<<CCGUARD_HEREDOC|"
+                           r"<<CCGUARD_HEREDOC(?=\d+(?:['\"]|\)\))))(\d+)")
 
 
 def takes_gate_out(text):
@@ -451,27 +458,34 @@ def takes_gate_out(text):
     push = PUSH.search(text, git.end())
     if push and NO_VERIFY.search(text, push.end()):
         return True
-    key = HOOKS_KEY.search(text, git.end())
-    if not key:
-        return False
-    before = text[git.end():key.start()]
-    if KEY_OF_OPTION.search(before[-40:]):
-        return True
-    if not re.search(r"\bconfig\b", before):
-        return False
-    value = QUOTED_VALUE if before.endswith(("'core.", '"core.')) else CONFIG_VALUE
-    return bool(CONFIG_SETS.search(before) or (
-        not CONFIG_READS.search(before) and value.match(text, key.end())))
+    config = reads = None
+    done = git.end()
+    for key in HOOKS_KEY.finditer(text, done):
+        part = text[done:key.start()]
+        if KEY_OF_OPTION.search(part[-40:]):
+            return True
+        config = config or re.search(r"\bconfig\b", part)
+        reads = reads or CONFIG_READS.search(part)
+        value = QUOTED_VALUE if part.endswith(("'core.", '"core.')) else CONFIG_VALUE
+        if config and (CONFIG_SETS.search(part) or (
+                not reads and value.match(text, key.end()))):
+            return True
+        done = key.start()
+    return False
 
 
 def check_gate_bypass(plain, found, first):
     """The same settings as check_git(), by text alone: the parser takes some commands that
     the shell runs for something else (a string for `bash -lc` or `ssh`, a case pattern in
-    `$(...)`, an apostrophe in a comment). `plain`: the command, comments blanked and
-    without heredoc bodies. `found`, `first`: as from split_heredocs(). A heredoc whose
-    operator was blanked was in a comment, so its body is commands."""
-    read = {int(n) for n in HEREDOC_READ.findall(plain)}
-    texts = [plain, *(body for n, (body, _) in enumerate(found, first) if n not in read)]
+    `$(...)`, an apostrophe in a comment). Of `--no-verify` only that of a push: what a
+    commit skips is checked when it is pushed. `plain`: the command without heredoc bodies,
+    and comments blanked where substitutions() does. `found`, `first`: as from
+    split_heredocs(). A body is left out only if its operator surely is one: not blanked
+    with a comment, and not as in NOT_A_HEREDOC."""
+    read = {int(n) for n in HEREDOC_READ.findall(plain)} - {
+        int(m.group(1)) for m in NOT_A_HEREDOC.finditer(plain)}
+    texts = [plain, *(body.replace("\\\n", "")
+                      for n, (body, _) in enumerate(found, first) if n not in read)]
     if any(takes_gate_out(part) for text in texts for part in COMMAND_END.split(text)):
         raise Deny("`git push --no-verify` and a change to core.hooksPath take the pre-push gate "
                    "out. Push without the option; the setting is the user's. If the command only "
@@ -729,7 +743,8 @@ def check(command, cwd, depth=0, outer=()):
     heredoc bodies of the command this one is a part of."""
     check_raw(command)
     stripped, found = split_heredocs(command, len(outer))
-    stripped = stripped.replace("\\\n", "")
+    # Comments first: a backslash at the end of one does not join the next line to it.
+    stripped = substitutions(stripped)[1].replace("\\\n", "")
     bodies = [*outer, *(body for body, _ in found)]
     quoted, plain = substitutions(stripped)
     check_gate_bypass(plain, found, len(outer))

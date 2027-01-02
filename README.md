@@ -71,7 +71,8 @@ another command starts (`timeout 60 git ...`, `xargs git ...`).
 
 `git push --no-verify` and a change to `core.hooksPath` are also denied wherever their text
 stands in a command, since ccguard does not read every form the shell runs (`bash -lc '...'`,
-`ssh <host> '...'`, a `case` inside `$(...)`). So a command that only mentions them is denied too:
+`ssh <host> '...'`, a `case` inside `$(...)`). Left out are heredoc bodies, and comments outside
+parentheses and `$(...)`. So a command that only mentions them is denied too:
 `git commit -m 'never git push --no-verify'`, `grep 'git push --no-verify' README.md`. Put such
 text in a heredoc with a quoted delimiter (`<<'EOF'`) or in a file (`git commit -F <file>`), and
 search with the Grep tool. In the same way, a command that names ccguard's config or plugin

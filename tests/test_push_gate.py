@@ -163,7 +163,11 @@ def test_gate_cannot_be_taken_out_through_another_command():
                 "timeout 60 git commit --no-verify -m x", "timeout 60 git config --unset core.hooksPath",
                 "timeout 60 git push origin feat >/tmp/o 2>&1 --no-verify",
                 "bash -lc 'git config \"core.hooksPath\" /x'",
-                "bash -lc 'git push origin feat 2>&1 --no-verify'"):
+                "bash -lc 'git push origin feat 2>&1 --no-verify'",
+                "ssh host 'git -C /srv/hooks-path config core.hooksPath /x'",
+                "ssh host 'git -C /srv/hooks-path -c core.hooksPath=/x push'",
+                "ssh host 'git config -f /srv/hooks-path/c core.hooksPath /x'",
+                "# see <<EOF\ngit push \\\n  --no-verify origin feat\nEOF"):
         case(f"denied: {cmd!r}", cmd, 2)
     for cmd in ("timeout 60 git push origin feat 2>&1 | tail -3", "timeout 60 git -C {work} push",
                 "echo feat | xargs git push origin", "bash -lc 'git push origin feat'",
@@ -181,6 +185,13 @@ def test_gate_cannot_be_taken_out_where_the_shell_reads_on():
                        ("<(...)", "diff <({}) x"), (">(...)", "echo x > >({})"),
                        ("a heredoc sign in a comment", "# see <<EOF\n{}\nEOF"),
                        ("a quoted heredoc sign in a comment", "ls # see <<'EOF'\n{}\nEOF"),
+                       ("a heredoc sign in a comment in a subshell", "(\n# see <<EOF\n{}\nEOF\n)"),
+                       ("a heredoc sign in a comment in $(...)", "x=$(ls # see <<EOF\n{}\nEOF\n)"),
+                       ("a heredoc sign in quotes", "echo '<<X'\n{}\nX"),
+                       ("a heredoc sign at the end of a string", "echo \"a <<X\"\n{}\nX"),
+                       ("a shift in arithmetic", "echo $((1<<n))\n{}\nn"),
+                       ("a comment that ends in a backslash", "# note \\\n{}"),
+                       ("the same after a command", "ls # note \\\n{}"),
                        ("a comment after an array in zsh", "a=(1)# don't\n{}\n# don't"),
                        ("a zsh glob flag, then a comment", "[[ a == (#i)A ]]\n# don't\n{}"),
                        ("comments in a subshell", "(\n# don't\n{}\n# don't\n)"),
@@ -192,12 +203,25 @@ def test_gate_cannot_be_taken_out_where_the_shell_reads_on():
             case(f"denied: {name} with {cmd!r}", form.replace("{}", cmd), 2)
 
 
+def test_comment_does_not_join_the_next_line():
+    """A backslash at the end of a comment means nothing to the shell."""
+    for cmd in ("# note \\\ngh pr comment 1 -b secret-handle", "ls # note \\\ngh pr comment 1 -b secret-handle"):
+        case(f"denied: {cmd!r}", cmd, 2, gh_setup())
+    case("denied: a push after it, gate inactive", "# note \\\ngit push origin feat", 2, active=False)
+    case("denied: a post on two lines", "gh pr comment 1 \\\n  -b secret-handle", 2, gh_setup())
+    case("allowed: a # that is part of a word joined from two lines", "echo a\\\n#b; git log -1", 0)
+
+
 def test_mentions_of_the_gate():
     """What only reads or names these settings goes through, where the text shows it."""
     for cmd in ("H=$(git config core.hooksPath); ls \"$H\"", 'echo "$(git config core.hooksPath) is set"',
-                "git config core.hooksPath 2>/dev/null", "git config core.hooksPath || echo none",
+                "git config core.hooksPath 2>/dev/null", "git config core.hooksPath &>/dev/null || echo none",
+                "ls \\\n  -l # a command on two lines", "git log -1 \\\n  --format=%h",
+                "git commit --allow-empty -m 'fix' -F - <<'EOF' # note\nnever git push --no-verify\nEOF",
+                "git config core.hooksPath || echo none",
                 "git config core.hooksPath # the gate", "git config --global --get core.hooksPath",
                 "git config --show-origin core.hooksPath", "git config --get core.hooksPath ^/home",
+                "git config --get -f hooks-path/c core.hooksPath ^/home",
                 'x="$(git config core.hooksPath # the gate\n)"', "git log -1 -- docs/hooks-path.md README.md",
                 "git diff hooks-path README.md", "git grep hooksPath", "x=`git config core.hooksPath`",
                 "git log -1 # never git push --no-verify", "git log -1; grep -rn -e --no-verify README.md",
