@@ -12,8 +12,9 @@ compares the table with the gh that is installed.
 import os
 import re
 from collections import namedtuple
+from urllib.parse import unquote, urlsplit
 
-from ccguard_content import Deny, content_patterns, first_hit, git_out
+from ccguard_content import SECRET_PATTERNS, Deny, content_patterns, first_hit, git_out
 
 MAX_FILE = 20 << 20
 
@@ -141,6 +142,8 @@ GRAPHQL_WRITES = re.compile(r"\b(createRef|updateRefs?|deleteRef|mergePullReques
                             r"createCommitOnBranch|enablePullRequestAutoMerge|"
                             r"updatePullRequestBranch)\b")
 IN_URL = re.compile(r"https?://([^/\s]+)/([^/\s]+)/([^/\s?#]+)", re.I)
+REMOTE = re.compile(r"(.+)\s+(.+)\s+\((push|fetch)\)")  # a line of `git remote -v`
+RANK = {"upstream": 0, "github": 1, "origin": 2}  # the order in which gh takes remotes, then any other
 
 
 # texts: (option, value) pairs. files: the paths it reads, "-" for stdin. targets: what it
@@ -340,17 +343,58 @@ def _of_endpoint(endpoint):
     return endpoint if UNEXPANDED.search(endpoint) else ""  # graphql, user, orgs, ...
 
 
-def destinations(post, cwd, gh_repo=None):
-    """Where a post goes, each as host/owner/repository or a remote's URL. "" = unknown, and
-    so is one with a variable in it. `gh_repo`: a GH_REPO set for this command."""
+def _host(url):
+    """The host of a remote's URL, None when gh takes it for no repository (a path, ...)."""
+    if ":" in url and "\\" not in url and not re.match(r"(ssh|git|https?|ftps?|file|git\+(ssh|https)):", url):
+        url = "ssh://" + url.replace(":", "/", 1)
+    try:
+        parts = urlsplit(url)
+        host = parts.hostname
+    except ValueError:
+        return None
+    return host.removeprefix("www.") if host and unquote(parts.path).strip("/").count("/") == 1 else None
+
+
+def _current(post, cwd):
+    """Where a post goes that names no repository: the remote gh takes when it cannot ask, or
+    all it may take when that cannot be told from here."""
+    urls, chosen, found = {}, {}, []
+    for m in map(REMOTE.match, (git_out(cwd, "remote", "-v") or "").splitlines()):
+        if m:
+            urls.setdefault(m.group(1), {})[m.group(3)] = m.group(2)
+    # what `gh repo set-default` wrote: "base" for the remote itself, or a repository
+    for line in (git_out(cwd, "config", "--get-regexp", r"^remote\..*\.gh-resolved$") or "").splitlines():
+        key, _, value = line.partition(" ")
+        chosen[key.split(".")[1]] = value
+    for name, by_use in urls.items():
+        url = next((u for u in (by_use.get("fetch"), by_use.get("push")) if u and _host(u)), None)
+        if url:
+            value = chosen.get(name)
+            repo = url if value == "base" else value and "/".join([_host(url), *value.split("/")[-2:]])
+            found.append((RANK.get(name.lower(), len(RANK)), url, repo))
+    if not found:  # gh will fail
+        return [u for by_use in urls.values() for u in by_use.values()] or [""]
+    picked = [(rank, repo) for rank, _, repo in found if repo]
+    if len({_host(url) for _, url, _ in found}) > 1:  # gh leaves out hosts it is not logged in to
+        return [url for _, url, _ in found] + [repo for _, repo in picked]
+    first = [url for rank, url, _ in found if rank == min(r for r, _, _ in found)]
+    picked = [repo for rank, repo in picked if rank == min(r for r, _ in picked)]
+    if post.group == "variable":  # the one group that does not look at the choice
+        return picked + first
+    return picked or first
+
+
+def _named(post, gh_repo):
+    """The destinations the command names, and whether it may also go to the current repository."""
     if post.group == "gist":
-        return ["gist.github.com"]
+        return ["gist.github.com"], False
     if (post.group, post.action) in NO_REPOSITORY or post.values.get("--org"):
-        return [""]
+        return [""], False
+    repo = post.values.get("--repo") or gh_repo or os.environ.get("GH_REPO")
     if post.group == "api":
         places = [_of_endpoint(t) for t in post.targets or [""]]
     elif (post.group, post.action) == ("repo", "edit"):
-        places = [_full(t) for t in post.targets]
+        places, repo = [_full(t) for t in post.targets], None  # it does not look at GH_REPO
     elif post.group in LOCATED:
         urls = [(t, IN_URL.match(t)) for t in post.targets]  # a variable may be a URL
         places = ["/".join(m.groups()) if m else t if UNEXPANDED.search(t) else None for t, m in urls]
@@ -358,9 +402,26 @@ def destinations(post, cwd, gh_repo=None):
         places = []
     found = [p for p in places if p is not None]
     if found and None not in places and not post.unsure:
-        return found
-    repo = post.values.get("--repo") or gh_repo or os.environ.get("GH_REPO")
-    return [*found, _full(repo) if repo else git_out(cwd, "remote", "get-url", "origin") or ""]
+        return found, False
+    return [*found, *([_full(repo)] if repo else [])], not repo
+
+
+def destinations(post, cwd, gh_repo=None):
+    """Where a post may go, each as host/owner/repository or a remote's URL. "" = unknown, and
+    so is one with a variable in it. `gh_repo`: a GH_REPO set for this command."""
+    named, current = _named(post, gh_repo)
+    return named + (_current(post, cwd) if current else [])
+
+
+def _how_to_name(post, cwd, destination, gh_repo):
+    """What to add to a denial when gh picked the destination from several remotes."""
+    if destination in _named(post, gh_repo)[0] or len((git_out(cwd, "remote") or "").split()) < 2:
+        return ""
+    how = {"api": "`repos/<owner>/<repo>/...` as the endpoint", "repo edit": "`gh repo edit <owner>/<repo>`"}
+    return (" The command names no repository, so gh takes one of the remotes: the one chosen with "
+            "`gh repo set-default`, else `upstream`, `github` or `origin`, in that order. If another "
+            "one is meant, name it: " + (how.get(post.group) or how.get(f"{post.group} {post.action}")
+                                         or "`-R <owner>/<repo>`") + ".")
 
 
 def names_repository_in_variable(post, cwd, gh_repo=None):
@@ -379,5 +440,7 @@ def check_texts(post, texts, cwd, gh_repo=None):
         for where, text in texts:
             label = first_hit(text, patterns)
             if label:
+                everywhere = label in dict(SECRET_PATTERNS)
                 raise Deny(f"The {where} text that `gh {group}` would post matches {label}. "
-                           "Rewrite it before posting.")
+                           "Rewrite it before posting."
+                           + ("" if everywhere else _how_to_name(post, cwd, destination, gh_repo)))

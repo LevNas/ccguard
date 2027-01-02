@@ -345,6 +345,33 @@ def test_destination_in_the_arguments(e):
 
 
 @in_env
+def test_current_repository(e):
+    """Nothing names a repository, so gh picks a remote: see the same test of push-gate.py."""
+    def git(*args):
+        subprocess.run(["git", "-C", e.work, *args], check=True, env=e.env())
+    git("remote", "set-url", "origin", "https://github.com/someone/private.git")
+    post = 'T=secret-handle; gh pr comment 1 -b "$T"'
+    for name, step, cmd, ok in (
+            ("origin", None, post, True),
+            ("another remote", ("remote", "add", "fork", "https://github.com/o/public.git"), post, True),
+            ("upstream added in the same call", None,
+             f"git remote add upstream https://github.com/o/public.git; {post}", False),
+            ("upstream", None, post, False),
+            ("origin, chosen over upstream", ("config", "remote.origin.gh-resolved", "base"), post, True),
+            ("upstream, for gh variable", None, 'T=secret-handle; gh variable set NAME -b "$T"', False),
+            ("another remote chosen in the same call", None, "git config --unset remote.origin.gh-resolved; "
+             f"git config remote.fork.gh-resolved base; {post}", False),
+            ("a repository named with -R", None, f"{post} -R someone/private", True),
+            ("gh repo edit next to GH_REPO", None,
+             'export GH_REPO=someone/private; T=secret-handle; gh repo edit -d "$T"', False)):
+        if step:
+            git(*step)
+        proc, calls = e.run(cmd)
+        check(f"{'allowed' if ok else 'denied'}: to {name}", bool(calls) == ok and ok == (not proc.returncode),
+              (proc.returncode, proc.stderr, calls))
+
+
+@in_env
 def test_what_cannot_be_checked(e):
     os.mkfifo(os.path.join(e.work, "pipe"))
     for name, cmd in (("a missing file", "gh pr comment 1 -F missing.md"),
