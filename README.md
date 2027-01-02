@@ -66,7 +66,18 @@ writing `core.hooksPath` (reading it is fine), clearing `CLAUDECODE` or the envi
 around git, overriding `HOME`, `XDG_CONFIG_HOME` or `GIT_CONFIG_*` around a push, a push
 through `sudo`, `git send-pack`, and writes to ccguard's config or plugin files or to the
 records of its gh wrapper (from Bash, and from the Edit/Write tools via `protect-files.py`). `bash -c`, `sh -c` and `eval` strings,
-and what `$(...)` and backticks run, are checked like the command itself.
+and what `$(...)` and backticks run, are checked like the command itself, and so is a git that
+another command starts (`timeout 60 git ...`, `xargs git ...`).
+
+`git push --no-verify` and a change to `core.hooksPath` are also denied wherever their text
+stands in a command, since ccguard does not read every form the shell runs (`bash -lc '...'`,
+`ssh <host> '...'`, a `case` inside `$(...)`). Left out are heredoc bodies, and comments outside
+parentheses and `$(...)`. So a command that only mentions them is denied too:
+`git commit -m 'never git push --no-verify'`, `grep 'git push --no-verify' README.md`. Put such
+text in a heredoc with a quoted delimiter (`<<'EOF'`) or in a file (`git commit -F <file>`), and
+search with the Grep tool. In the same way, a command that names ccguard's config or plugin
+files counts as a write when it has a `>` (also `2>&1`) or a program such as `python3` anywhere.
+To read them, use the Read tool, or `ls`, `grep` or `jq` in a call of its own.
 
 The hooks directory is checked by its content instead of by command text: before every Bash
 command, ccguard rewrites any hook that differs from what it writes, is missing or is not
@@ -85,7 +96,10 @@ and the files and heredocs they read. The arguments are read the way gh reads th
 before the action, `-dF <file>`, `gh pr new`), and all of them are checked but those known to
 stay here or to name something that exists: a path, a branch, a label to add, a `--jq` filter.
 Text that cannot be read first — stdin from a pipe, `$(...)`, backticks, a file that is not
-there yet, a path in a shell variable — is denied, as is a gh post wrapped in another command. What works: write the text to a file in an earlier call, then pass its
+there yet, a path in a shell variable — is denied, as is a gh post wrapped in another command.
+A post is not seen where ccguard reads the command differently from the shell: in a `case` inside
+`"$(...)"`, after a heredoc sign in a comment, or in `"$(...)"` after `(( 2 #1 ))`. The gh wrapper
+below sees those. What works: write the text to a file in an earlier call, then pass its
 absolute path written out. Stdin is read from the post's own heredoc, a plain
 `cat <<'EOF' |` before it, or `< file`. The destination is the gist site for a gist,
 the repository that a `gh api` endpoint or `gh repo edit` names, or else the first of these: a
@@ -163,8 +177,9 @@ message cannot spread the value it caught.
   (`CCGUARD_PUSH_GATE_MAX_COMMITS`), an invalid config or a crash of the gate is a denial.
   Other commands are never touched.
 - **Threat model**: ccguard stops a cooperating agent's mistakes and shortcuts. It is not a
-  sandbox: an agent with a shell that is set on defeating it can (a script file that runs
-  `git push --no-verify`, for one). For a public repository, server-side branch protection
+  sandbox: an agent with a shell that is set on defeating it can. Not seen, for example, is
+  `git push --no-verify` in a script file, in a heredoc given to a shell (`bash <<'EOF'`), or
+  with `git` in a variable. For a public repository, server-side branch protection
   on the default branch and GitHub push protection are the real guarantee; keep them on,
   and keep the permission deny rules as another layer.
 - **Side effects of a global `core.hooksPath`**: every git hook call starts a small shell

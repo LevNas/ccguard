@@ -146,6 +146,113 @@ def test_gate_cannot_be_taken_out():
     case("allowed: env with a rebase", "env X=1 git rebase -i HEAD~1", 0)
 
 
+NO_VERIFY = "git push --no-verify origin feat"
+HOOKS_PATH = "git config core.hooksPath /x"
+
+
+def test_gate_cannot_be_taken_out_through_another_command():
+    """git started by another program is judged like git itself."""
+    for outer in ("timeout 60 {}", "nice {}", "echo feat | xargs {}", "stdbuf -oL {}", "setsid {}",
+                  "mise exec -- {}", "nix develop -c {}", "op run -- {}",
+                  "find . -maxdepth 0 -exec {} ;", "bash -lc '{}'", "bash -ec '{}'", "zsh -ic '{}'",
+                  "timeout 60 bash -c '{}'", "nix develop -c bash -c '{}'", "ssh host '{}'",
+                  "echo '{}' | bash"):
+        for cmd in (NO_VERIFY, HOOKS_PATH, "git -c core.hooksPath=/x push origin feat"):
+            case(f"denied: {outer.format(cmd)!r}", outer.format(cmd), 2)
+    for cmd in ("timeout 60 git push origin feat '--no-verify'", "timeout 60 git send-pack origin feat",
+                "timeout 60 git commit --no-verify -m x", "timeout 60 git config --unset core.hooksPath",
+                "timeout 60 git push origin feat >/tmp/o 2>&1 --no-verify",
+                "bash -lc 'git config \"core.hooksPath\" /x'",
+                "bash -lc 'git push origin feat 2>&1 --no-verify'",
+                "ssh host 'git -C /srv/hooks-path config core.hooksPath /x'",
+                "ssh host 'git -C /srv/hooks-path -c core.hooksPath=/x push'",
+                "ssh host 'git config -f /srv/hooks-path/c core.hooksPath /x'",
+                "# see <<EOF\ngit push \\\n  --no-verify origin feat\nEOF"):
+        case(f"denied: {cmd!r}", cmd, 2)
+    for cmd in ("timeout 60 git push origin feat 2>&1 | tail -3", "timeout 60 git -C {work} push",
+                "echo feat | xargs git push origin", "bash -lc 'git push origin feat'",
+                "timeout 60 git config core.hooksPath", "timeout 60 git log --grep push --no-verbose"):
+        case(f"allowed: {cmd!r}", cmd, 0)
+    case("denied: another command pushes from a repository without the gate",
+         "cd / && timeout 60 git -C {work} push", 2, active=False)
+    case("denied: another command and a push git is not seen to run",
+         "echo . | xargs -I@ git -C @ push", 2, active=False)
+
+
+def test_gate_cannot_be_taken_out_where_the_shell_reads_on():
+    """Forms 10 to 17 of #7: the shell runs the command, the parser takes it for something else."""
+    for name, form in (("a case pattern in $(...)", 'x="$(case a in a) {};; esac)"'),
+                       ("<(...)", "diff <({}) x"), (">(...)", "echo x > >({})"),
+                       ("a heredoc sign in a comment", "# see <<EOF\n{}\nEOF"),
+                       ("a quoted heredoc sign in a comment", "ls # see <<'EOF'\n{}\nEOF"),
+                       ("a heredoc sign in a comment in a subshell", "(\n# see <<EOF\n{}\nEOF\n)"),
+                       ("a heredoc sign in a comment in $(...)", "x=$(ls # see <<EOF\n{}\nEOF\n)"),
+                       ("a heredoc sign in quotes", "echo '<<X'\n{}\nX"),
+                       ("a heredoc sign at the end of a string", "echo \"a <<X\"\n{}\nX"),
+                       ("a shift in arithmetic", "echo $((1<<n))\n{}\nn"),
+                       ("a comment that ends in a backslash", "# note \\\n{}"),
+                       ("the same after a command", "ls # note \\\n{}"),
+                       ("a comment after an array in zsh", "a=(1)# don't\n{}\n# don't"),
+                       ("a zsh glob flag, then a comment", "[[ a == (#i)A ]]\n# don't\n{}"),
+                       ("comments in a subshell", "(\n# don't\n{}\n# don't\n)"),
+                       ("comments in $(...)", "x=$(\n# don't\n{}\n# don't\n)"),
+                       ("a base in arithmetic", '(( 2 #1 )); x="$({})"'),
+                       ("$${", "echo $${\n# don't\n{}\n# don't")):
+        for cmd in (NO_VERIFY, HOOKS_PATH, "git -c core.hooksPath=/x push origin feat",
+                    "git config --unset core.hooksPath"):
+            case(f"denied: {name} with {cmd!r}", form.replace("{}", cmd), 2)
+
+
+def test_comment_does_not_join_the_next_line():
+    """A backslash at the end of a comment means nothing to the shell."""
+    for cmd in ("# note \\\ngh pr comment 1 -b secret-handle", "ls # note \\\ngh pr comment 1 -b secret-handle"):
+        case(f"denied: {cmd!r}", cmd, 2, gh_setup())
+    case("denied: a push after it, gate inactive", "# note \\\ngit push origin feat", 2, active=False)
+    case("denied: a post on two lines", "gh pr comment 1 \\\n  -b secret-handle", 2, gh_setup())
+    case("allowed: a # that is part of a word joined from two lines", "echo a\\\n#b; git log -1", 0)
+
+
+def test_mentions_of_the_gate():
+    """What only reads or names these settings goes through, where the text shows it."""
+    for cmd in ("H=$(git config core.hooksPath); ls \"$H\"", 'echo "$(git config core.hooksPath) is set"',
+                "git config core.hooksPath 2>/dev/null", "git config core.hooksPath &>/dev/null || echo none",
+                "ls \\\n  -l # a command on two lines", "git log -1 \\\n  --format=%h",
+                "git commit --allow-empty -m 'fix' -F - <<'EOF' # note\nnever git push --no-verify\nEOF",
+                "git config core.hooksPath || echo none",
+                "git config core.hooksPath # the gate", "git config --global --get core.hooksPath",
+                "git config --show-origin core.hooksPath", "git config --get core.hooksPath ^/home",
+                "git config --get -f hooks-path/c core.hooksPath ^/home",
+                'x="$(git config core.hooksPath # the gate\n)"', "git log -1 -- docs/hooks-path.md README.md",
+                "git diff hooks-path README.md", "git grep hooksPath", "x=`git config core.hooksPath`",
+                "git log -1 # never git push --no-verify", "git log -1; grep -rn -e --no-verify README.md",
+                "git push origin feat; grep -n -e --no-verify README.md",
+                "echo 'git config core.hooksPath' here",
+                "git commit --allow-empty -F - <<'EOF'\nnever git push --no-verify or git config core.hooksPath /x\nEOF"):
+        case(f"allowed: {cmd!r}", cmd, 0)
+    # The text cannot tell prose from a command; the denial names a way that works.
+    for cmd in ("git commit -m 'never git push --no-verify'", "grep -n 'git push --no-verify' README.md",
+                "echo 'run git config core.hooksPath /x'"):
+        err = case(f"denied: {cmd!r}", cmd, 2)
+        check("  says how to write it", "<<'EOF'" in err and "git commit -F" in err and "Grep" in err, err)
+
+
+def test_mentions_long_command():
+    """The time grows with the length, not with its square: the hook has 30 seconds."""
+    for name, cmd in (("push", "git push " * 40000), ("hooksPath", "git config hooksPath " * 20000),
+                      ("dashes", "echo git " + "push -- " * 40000),
+                      ("git in prose", "echo " + "git x push " * 20000)):
+        start = time.monotonic()
+        rc = case_long(cmd)
+        check(f"long: {name}", rc in (0, 2), rc)
+        check(f"  in time: {name}", time.monotonic() - start < 10, time.monotonic() - start)
+
+
+def case_long(command):
+    with tempfile.TemporaryDirectory() as base:
+        return Repo(base).run(command)[0]
+
+
+
 HOOKS = "~/.local/share/ccguard/git-hooks"
 CONFIG = "~/.config/ccguard/push-gate.json"
 
@@ -709,7 +816,8 @@ def test_substitutions_are_checked():
                 "x=\"$(gh pr comment 1 --body-file - <<'EOF'\nclean\nEOF\n)\"",
                 "x=\"$(echo ')'; gh pr comment 1 -b hi)\"",
                 'x="$(gh pr view 3 --json title)"', 'x="$(git log -1)"',
-                "git commit -m 'never `git push --no-verify` or $(gh pr comment 1 -b secret-handle)'"):
+                "git commit -m 'never `git push -f` or $(gh pr comment 1 -b secret-handle)'",
+                "git commit --allow-empty -F - <<'EOF'\nnever `git push --no-verify`\nEOF"):
         case(f"allowed: {cmd!r}", cmd, 0, gh_setup("hi"))
 
 
@@ -1276,6 +1384,20 @@ def test_wrapper_record_is_the_users():
         case(f"denied: {cmd!r}", cmd, 2, wrapped())
     case("allowed: reading the record", "cat ~/.local/share/ccguard/gh-wrapper/s-1", 0, wrapped())
     case("allowed: editing the wrapper's source", "cp /tmp/a src/ccguard/hooks/gh-wrapper/gh", 0, wrapped())
+
+
+def test_own_files_denial_says_what_was_matched():
+    """Most of these only read; the denial says why they count as a change and how to read."""
+    for cmd, matched in ((f"ls {PLUGIN} 2>/dev/null", "`>`"),
+                         (f"ls {PLUGIN}; python3 tests/run.py", "`python3`"),
+                         (f"awk 1 {CONFIG}", "`awk`"),
+                         (f"sed -e s/secret-handle/b/ -i {CONFIG}", "`sed ... -i`"),
+                         (f"find {PLUGIN} -name secret-handle -delete", "`find ... -delete`"),
+                         (f"git -C secret-handle config -f {CONFIG} a.b c", "`git ... config`")):
+        err = case(f"denied: {cmd!r}", cmd, 2)
+        check(f"  names {matched}", matched in err, err)
+        check("  says how to read", "Read tool" in err and "call of its own" in err, err)
+        check("  repeats nothing else of the command", "secret-handle" not in err, err)
 
 
 def test_wrapper_long_command():
