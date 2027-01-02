@@ -648,9 +648,14 @@ def check_raw(command):
     if GIT.search(joined) and CLEARS_CLAUDECODE.search(joined):
         raise Deny("This clears CLAUDECODE or the environment around git, which turns the "
                    "pre-push gate off. Run git with the environment as it is.")
-    if TEXT_PROTECTED.search(joined) and WRITES.search(joined):
-        raise Deny("This would change ccguard's gate or config. Those are the user's "
-                   "to change.")
+    write = TEXT_PROTECTED.search(joined) and WRITES.search(joined)
+    if write:
+        words = write.group(0).split()  # what is between them may be private
+        matched = words[0] if len(words) == 1 else f"{words[0]} ... {words[-1]}"
+        raise Deny("This names ccguard's gate or config, and a command with "
+                   f"`{matched}` anywhere in it counts as a change to them. Those are the user's "
+                   "to change. To read them, use the Read tool, or run ls, grep or jq in a call "
+                   "of its own, without `>` (also not `2>&1`).")
 
 
 def check_hooks_write(command, pushes):

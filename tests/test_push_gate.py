@@ -1362,6 +1362,20 @@ def test_wrapper_record_is_the_users():
     case("allowed: editing the wrapper's source", "cp /tmp/a src/ccguard/hooks/gh-wrapper/gh", 0, wrapped())
 
 
+def test_own_files_denial_says_what_was_matched():
+    """Most of these only read; the denial says why they count as a change and how to read."""
+    for cmd, matched in ((f"ls {PLUGIN} 2>/dev/null", "`>`"),
+                         (f"ls {PLUGIN}; python3 tests/run.py", "`python3`"),
+                         (f"awk 1 {CONFIG}", "`awk`"),
+                         (f"sed -e s/secret-handle/b/ -i {CONFIG}", "`sed ... -i`"),
+                         (f"find {PLUGIN} -name secret-handle -delete", "`find ... -delete`"),
+                         (f"git -C secret-handle config -f {CONFIG} a.b c", "`git ... config`")):
+        err = case(f"denied: {cmd!r}", cmd, 2)
+        check(f"  names {matched}", matched in err, err)
+        check("  says how to read", "Read tool" in err and "call of its own" in err, err)
+        check("  repeats nothing else of the command", "secret-handle" not in err, err)
+
+
 def test_wrapper_long_command():
     """The time grows with the length, not with its square: the hook has 30 seconds."""
     for name, cmd in (("a string", "timeout 9 bash -c 'echo " + "word gh pr " * 20000 + "view'"),
