@@ -87,9 +87,9 @@ stay here or to name something that exists: a path, a branch, a label to add, a 
 Text that cannot be read first — stdin from a pipe, `$(...)`, backticks, a file that is not
 there yet, a path in a shell variable — is denied, as is a gh post wrapped in another command. What works: write the text to a file in an earlier call, then pass its
 absolute path written out. Stdin is read from the post's own heredoc, a plain
-`cat <<'EOF' |` before it, or `< file`. The destination is a URL in the arguments, the
-repository given to `gh repo edit`, the last `-R`, `GH_REPO`, the `gh api` endpoint or the
-gist site, else `origin`. It is unknown, so nothing is exempt, for a project, a new
+`cat <<'EOF' |` before it, or `< file`. The destination is the gist site for a gist,
+the repository that a `gh api` endpoint or `gh repo edit` names, or else the first of these: a
+URL in the arguments, the last `-R`, `GH_REPO`, `origin`. It is unknown, so nothing is exempt, for a project, a new
 repository, a variable of an organization, a `gh api` endpoint outside `repos/`, and one
 given in a shell variable. Command substitution is denied only
 where the shell would expand it (not inside single quotes), and

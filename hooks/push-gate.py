@@ -525,7 +525,7 @@ def runs_next(before):
 def leaves_shell(cmd):
     """Whether the command surely changes nothing in the shell that runs it."""
     if cmd[0] in DECLARES:  # what `export $(cat .env)` sets is not known
-        return all(re.fullmatch(r"-\w+|\w+(=.*)?", w, re.S) for w in cmd[1:])
+        return all(re.fullmatch(r"-\w+|(\w+(=.*)?)?", w, re.S) for w in cmd[1:])
     if cmd[0] in ("[", "[[", "for", "select"):  # a command may follow without a `;`
         return cmd[-1] in ("]", "]]") if cmd[0][0] == "[" else not {"do", "{"} & set(cmd)
     return cmd[0] in LEAVES_SHELL or bool(re.fullmatch(r"[\w.~+@%-]*/[\w./+@%-]*", cmd[0]))

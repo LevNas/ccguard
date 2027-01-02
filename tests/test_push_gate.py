@@ -885,6 +885,37 @@ def test_gh_destination_in_the_arguments():
          gh_setup(skip=[r"someone/private"]))
 
 
+def test_gh_name_from_a_substitution():
+    """The name of a gist file is cut from a path, which must not hide the substitution."""
+    for cmd in ('gh gist edit 0123abcd -a "$(cat {work}/body.md)" body.txt',
+                'gh gist edit 0123abcd --add "`cat ./body.md`" body.txt', 'gh gist edit 0123abcd -a "$(cat body.md)" body.txt',
+                'gh gist create "$(echo ./body.md)"', 'gh pr comment 1 --attach "$(echo ./body.md)"'):
+        def setup(repo):
+            gh_setup("hi")(repo)
+            repo.write("body.txt", "hi")
+        case(f"denied: {cmd}", cmd, 2, setup)
+
+
+def test_gh_destination_next_to_an_unknown_option():
+    """The word after it may be its value, so the post may go where it would without that word."""
+    url, skip = "https://github.com/someone/private/pull/1", gh_setup(skip=[r"someone/private"])
+    for cmd in (f"gh pr comment --brand-new {url} -b TEXT", f"gh pr comment -Z {url} -b TEXT",
+                f"gh pr comment --brand-new {url} -R o/public -b TEXT", "gh repo edit --brand-new someone/private -d TEXT",
+                "gh api --brand-new repos/someone/private/issues repos/o/public/issues -f body=TEXT"):
+        case(f"denied: {cmd}", cmd.replace("TEXT", "secret-handle"), 2, skip)
+        case(f"allowed: clean: {cmd}", cmd.replace("TEXT", "hi"), 0, skip)
+    case("allowed: both are skipped", f"gh pr comment --brand-new {url} -R someone/private -b secret-handle", 0, skip)
+    for cmd in ("gh api --brand-new x repos/o/r/git/refs -f ref=x",
+                "gh api --brand-new x graphql -f query='mutation { deleteRef(input: {}) { clientMutationId } }'"):
+        case(f"denied: {cmd}", cmd, 2, gh_setup())
+
+
+def test_gh_false_is_known():
+    """`--draft=false` is not an unknown option, so a URL alone says where the post goes."""
+    case("allowed: a skipped repository by URL", "gh pr comment --editor=false -b secret-handle "
+         "https://github.com/someone/private/pull/1", 0, gh_setup(skip=[r"someone/private"]))
+
+
 def test_gh_destination_in_a_variable():
     """Without the wrapper the repository in a variable is not known, so nothing is exempt."""
     skip = [*SKIP_ORIGIN, r"^github\.com/\$"]
@@ -962,6 +993,13 @@ def test_gh_posts_inside_other_commands():
 
 
 # --------------------------------------------------- with the gh wrapper in force
+
+def test_wrapper_after_an_empty_word():
+    post = 'gh pr comment 1 -b "$(cat body.md)"'
+    for cmd in (f"read -r -d '' x < body.md; {post}", f"while IFS= read -r -d '' f; do {post}; done < body.md",
+                f"[ '' = x ] || {post}", f"printf ''; {post}", f"export A=''; {post}"):
+        case(f"left to the wrapper: {cmd}", cmd, 0, wrapped())
+    case("denied: a name from a variable", f"export '' $X; {post}", 2, wrapped())
 
 def wrapped(session="s-1", wrapper=WRAPPER, **config):
     """gh_setup with the wrapper switched on, and its record of having run in `session`."""

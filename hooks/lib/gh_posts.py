@@ -119,7 +119,7 @@ ACTIONS = {
         files="--input -F --field", fields="-f --raw-field -F --field",
         unsent="--cache -H --header --hostname -q --jq -X --method -p --preview -t --template",
         bools="--allow-escape-sequences -i --include --paginate --silent --slurp --verbose",
-        args="endpoint unsent"),
+        args="endpoint"),
 }
 # These change a repository or what is distributed from it, whatever their text says.
 REFUSED = {
@@ -133,7 +133,7 @@ GROUPS = {group for group, _ in {**ACTIONS, **REFUSED}}
 OTHER_NAMES = {"agent": "agent-task", "agents": "agent-task", "agent-tasks": "agent-task"}  # of a group
 NO_REPOSITORY = {("repo", "create"), *(a for a in ACTIONS if a[0] == "project")}
 SAME = {"-R": "--repo", "-o": "--org", "-a": "--add"}  # two names of one option, so that the last one counts
-LOCATED = {"pr", "issue", "discussion", "repo"}  # groups whose target may be in another repository
+LOCATED = {"pr", "issue", "discussion"}  # groups whose target may be a URL
 UNEXPANDED = re.compile(r"[$`]")  # in what the shell has not expanded yet
 API_WRITES = re.compile(r"(^|/)repos/[^/]+/[^/]+/(git/|contents/|merges|branches/|releases|"
                         r"tags|pulls/\d+/merge|merge-upstream)")
@@ -145,7 +145,8 @@ IN_URL = re.compile(r"https?://([^/\s]+)/([^/\s]+)/([^/\s?#]+)", re.I)
 
 # texts: (option, value) pairs. files: the paths it reads, "-" for stdin. targets: what it
 # is about, as given. values: those of the other options by long name, the last of each.
-Post = namedtuple("Post", "group action texts files targets values")
+# unsure: there is an option the table lacks, so one of the targets may be its value.
+Post = namedtuple("Post", "group action texts files targets values unsure")
 
 
 def _command(args):
@@ -309,17 +310,34 @@ def read_post(args, cwd="."):
             texts.append((name, value))
 
     if sub == ("gist", "edit") and values.get("--add"):
-        texts.append(("file name", os.path.basename(values["--add"])))
-        files = files if any(files) else [values["--add"]]
+        name = values["--add"]  # cut only when that hides no substitution from the gate
+        texts.append(("file name", name if UNEXPANDED.search(name) else os.path.basename(name)))
+        files = files if any(files) else [name]
     named = {k for k, _ in options}
     help_only = named & {"-h", "--help"} and not any(k and k.startswith("--help=") for k in named)
     if not help_only and not any(files) and (sub == ("gist", "create") or (
             sub == ("variable", "set") and not any(v for k, v in options if k in ("-b", "--body")))):
         files = ["-"]  # read without being asked to
-    if sub[0] == "api" and API_WRITES.search((targets or [""])[0]) and _method(action, options) != "GET":
+    if sub[0] == "api" and any(map(API_WRITES.search, targets)) and _method(action, options) != "GET":
         raise Deny("This `gh api` call changes refs, contents, merges or releases of a "
                    "repository, the way a push would. Leave it to the user.")
-    return Post(*sub, texts, files, targets, values)
+    known = frozenset().union(*action[:-1])
+    unsure = any(k.partition("=")[0] not in known for k in named if k)
+    return Post(*sub, texts, files, targets, values, unsure)
+
+
+def _full(repo):
+    return repo if repo.count("/") >= 2 else f"github.com/{repo}"
+
+
+def _of_endpoint(endpoint):
+    """The destination of a `gh api` endpoint, None for the current repository."""
+    m = re.match(r"/?repos/([^/{}]+)/([^/{}]+)", endpoint)
+    if m:
+        return f"github.com/{m.group(1)}/{m.group(2)}"
+    if re.match(r"/?repos/\{owner\}/\{repo\}", endpoint):
+        return None
+    return endpoint if UNEXPANDED.search(endpoint) else ""  # graphql, user, orgs, ...
 
 
 def destinations(post, cwd, gh_repo=None):
@@ -330,23 +348,19 @@ def destinations(post, cwd, gh_repo=None):
     if (post.group, post.action) in NO_REPOSITORY or post.values.get("--org"):
         return [""]
     if post.group == "api":
-        endpoint = (post.targets or [""])[0]
-        m = re.match(r"/?repos/([^/{}]+)/([^/{}]+)", endpoint)
-        if m:
-            return [f"github.com/{m.group(1)}/{m.group(2)}"]
-        if not re.match(r"/?repos/\{owner\}/\{repo\}", endpoint):
-            return [endpoint if UNEXPANDED.search(endpoint) else ""]  # graphql, user, orgs, ...
-    targets = post.targets if post.group in LOCATED else []
-    urls = [IN_URL.match(t) or UNEXPANDED.search(t) and t for t in targets]  # a variable may be a URL
-    found = [u if isinstance(u, str) else "/".join(u.groups()) for u in urls if u]
-    if found and all(urls):
+        places = [_of_endpoint(t) for t in post.targets or [""]]
+    elif (post.group, post.action) == ("repo", "edit"):
+        places = [_full(t) for t in post.targets]
+    elif post.group in LOCATED:
+        urls = [(t, IN_URL.match(t)) for t in post.targets]  # a variable may be a URL
+        places = ["/".join(m.groups()) if m else t if UNEXPANDED.search(t) else None for t, m in urls]
+    else:
+        places = []
+    found = [p for p in places if p is not None]
+    if found and None not in places and not post.unsure:
         return found
     repo = post.values.get("--repo") or gh_repo or os.environ.get("GH_REPO")
-    if (post.group, post.action) == ("repo", "edit") and post.targets:
-        repo = post.targets[0]
-    if repo:
-        return [*found, repo if repo.count("/") >= 2 else f"github.com/{repo}"]
-    return [*found, git_out(cwd, "remote", "get-url", "origin") or ""]
+    return [*found, _full(repo) if repo else git_out(cwd, "remote", "get-url", "origin") or ""]
 
 
 def names_repository_in_variable(post, cwd, gh_repo=None):
@@ -356,7 +370,7 @@ def names_repository_in_variable(post, cwd, gh_repo=None):
 def check_texts(post, texts, cwd, gh_repo=None):
     """Deny when a (where, text) pair of `texts` may not go to one of the destinations."""
     group = post.group
-    if group == "api" and (post.targets or [""])[0].strip("/") == "graphql":
+    if group == "api" and any(t.strip("/") == "graphql" for t in post.targets):
         if any(re.search(r"\bmutation\b", t) and GRAPHQL_WRITES.search(t) for _, t in texts):
             raise Deny("This GraphQL mutation changes refs or merges pull requests, the way a "
                        "push would. Leave it to the user.")

@@ -41,7 +41,8 @@ through.
   `gh gist rename`, `gh repo rename`.
 - `gh release upload` is denied, like `gh release create`.
 - An option ccguard does not know, such as one of a later gh, is read both ways: the word after
-  it is checked as a text, and as the next option.
+  it is checked as a text, and as the next option. If that word names a destination, the one
+  the post would have without it counts too.
 - `tests/check_gh_flags.py` compares the table of options with the gh that is installed.
 - README: how to tell whether the wrapper is in place, and that a running session does not pick
   up the setting.
