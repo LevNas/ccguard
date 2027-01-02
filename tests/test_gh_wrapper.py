@@ -461,16 +461,16 @@ def test_wrappers_of_other_versions(e):
     e.run("gh pr view 1", PATH=f"{loose}:{WRAPPER_DIR}:{e.bin}")
     check("other versions on PATH: the first one is recorded, not this one",
           record(e) == os.path.join(loose, "gh"), record(e))
+    os.remove(os.path.join(e.bin, "gh"))
     for name in ("gh-wrapper", "hooks/gh-wrapper"):
         folder = os.path.join(e.base, "own", name)
         os.makedirs(folder)
         e.fake(folder)
-        proc, calls = e.run(clean, PATH=f"{WRAPPER_DIR}:{folder}:/nowhere:{os.path.dirname(sys.executable)}")
+        proc, calls = e.run(clean, PATH=f"{WRAPPER_DIR}:{folder}:{e.bin}")
         check(f"a real gh in a folder named {name} is used", len(calls) == 1, (proc.returncode, proc.stderr))
     beside = os.path.join(os.path.dirname(strict), "bin")
     os.mkdir(beside)
     e.fake(beside)
-    os.remove(os.path.join(e.bin, "gh"))
     proc, calls = e.run(clean, PATH=f"{WRAPPER_DIR}:{beside}:{e.bin}")
     check("a real gh beside the wrapper of an older version is used", len(calls) == 1, (proc.returncode, proc.stderr))
     proc, calls = e.run("gh pr view 1", PATH=f"{WRAPPER_DIR}:{strict}:{e.bin}")
