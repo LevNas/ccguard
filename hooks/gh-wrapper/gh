@@ -8,10 +8,11 @@ commands before it in the same call have already run.
 
 Used only when "gh_wrapper" is true in the ccguard config (install_gh_wrapper.py puts this
 folder on PATH). Anything but a post is passed on without reading stdin. The real gh is
-the next one on PATH after this folder. Exit 1 denies,
-127 means there is no other gh; otherwise the status is gh's own.
+the next one on PATH after this folder that is not the wrapper of an older version. Exit 1
+denies, 127 means there is no other gh; otherwise the status is gh's own.
 """
 
+import json
 import os
 import re
 import sys
@@ -26,6 +27,28 @@ from gh_wrapper import remember  # noqa: E402
 FD = re.compile(r"/(?:dev|proc/self)/fd/(\d+)")
 
 
+def version(folder):
+    """The version of ccguard whose wrapper the folder holds, or None when that is not clear."""
+    folder = os.path.realpath(folder)
+    if os.path.basename(folder) != "gh-wrapper":
+        return None
+    try:
+        with open(os.path.join(folder, "..", "..", ".claude-plugin", "plugin.json"), encoding="utf-8") as f:
+            plugin = json.load(f)
+        return tuple(map(int, plugin["version"].split("."))) if plugin["name"] == "ccguard" else None
+    except (OSError, ValueError, LookupError, TypeError, AttributeError):
+        return None
+
+
+def is_older(folder):
+    """Whether it holds the wrapper of an older version. An update in a session that goes on
+    leaves that one on PATH; asked as well, it would undo what this version fixes. A newer one
+    is asked, so the order on PATH cannot switch it off."""
+    theirs = version(folder)
+    mine = theirs and version(HERE)
+    return bool(mine) and theirs < mine
+
+
 def find_gh():
     """(the real gh, whether this wrapper is the gh that PATH finds). The real one is
     looked for after this folder, so two versions of the wrapper on PATH do not call each
@@ -34,7 +57,7 @@ def find_gh():
     own = [k for k, d in enumerate(folders) if d and os.path.realpath(d) == os.path.realpath(HERE)]
     found = [(k, os.path.join(d, "gh")) for k, d in enumerate(folders) if k not in own
              and os.path.isfile(os.path.join(d, "gh")) and os.access(os.path.join(d, "gh"), os.X_OK)]
-    real = next((path for k, path in found if not own or k > own[0]), None)
+    real = next((path for k, path in found if (not own or k > own[0]) and not is_older(folders[k])), None)
     return real, bool(own) and not any(k < own[0] for k, _ in found)
 
 

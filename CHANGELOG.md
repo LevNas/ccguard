@@ -2,6 +2,18 @@
 
 All notable changes to this project will be documented in this file.
 
+## [0.5.2] - 2027-01-02
+
+### Fixed
+- After an update in a session that goes on, the gh wrapper of the version before stays on `PATH`
+  after the new one, which took it for the real gh. So a post had to pass every version, and one
+  that the new version allows could still be denied (#7). The wrapper now passes over those of
+  older versions. Nothing went through because of this: each version only denied more. A newer
+  one is still asked, and so is one whose version cannot be read.
+
+### Known
+- A version before 0.5.2 that comes first on `PATH` still asks the ones after it.
+
 ## [0.5.1] - 2027-01-02
 
 A `gh` post that names no repository is now checked for the remote gh takes, not for `origin`
