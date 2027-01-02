@@ -1,8 +1,12 @@
-"""What a `gh` command would post, read from its arguments.
+"""What a `gh` command would post, read from its arguments the way gh reads them.
 
 Shared by push-gate.py, which has the arguments as written in the command text, and the
 gh wrapper (gh-wrapper/gh), which has them as the shell expanded them. What only one of
 the two can know (substitutions, heredocs, stdin) stays with it.
+
+The table below says what is NOT sent; everything else is checked. An option or argument
+left out of it is then checked for nothing, not let through. tests/check_gh_flags.py
+compares the table with the gh that is installed.
 """
 
 import os
@@ -13,55 +17,231 @@ from ccguard_content import Deny, content_patterns, first_hit, git_out
 
 MAX_FILE = 20 << 20
 
-GH_TEXT = {"pr": {"create", "edit", "comment", "review", "close", "merge", "reopen"},
-           "issue": {"create", "edit", "comment", "close", "reopen"},
-           "release": {"create", "edit"},
-           "gist": {"create", "edit"},
-           "repo": {"create", "edit", "sync"},
-           "label": {"create", "edit"},
-           "variable": {"set"},
-           "project": {"create", "edit", "item-create", "item-edit"},
-           "alias": {"set", "import"},
-           "api": None}
-TEXT_FLAGS = {"pr": {"-t", "--title", "-b", "--body", "-c", "--comment", "--subject"},
-              "issue": {"-t", "--title", "-b", "--body", "-c", "--comment"},
-              "release": {"-t", "--title", "-n", "--notes"},
-              "gist": {"-d", "--desc"},
-              "repo": {"-d", "--description", "-h", "--homepage"},
-              "label": {"-d", "--description"},
-              "variable": {"-b", "--body"},
-              "project": {"--title", "--body", "-d", "--description", "--readme"},
-              "alias": set(),
-              "api": set()}
-FILE_FLAGS = {"--body-file", "--notes-file", "--input"}
-VALUE_FLAGS = {"-R", "--repo", "-B", "--base", "-H", "--head", "--header", "-l", "--label",
-               "-a", "--assignee", "-r", "--reviewer", "-m", "--milestone", "-p", "--project",
-               "-T", "--template", "-X", "--method", "-q", "--jq", "-t", "--hostname", "--cache",
-               "--preview", "-f", "--filename", "-c", "--color", "--target", "--owner",
-               "--format", "-A", "--author-email", "--match-head-commit", "--source", "--env"}
-API_TEXT = {"-f", "--raw-field"}
-API_FIELD = {"-F", "--field"}
+# How the options of an action are read. files: the value names a file whose content is
+# sent. attach: the same as `<file>#<text>`. unsent: the value stays here, or only names
+# something that exists. bools: no value. fields: `key=value`, and `key=@file` if in files
+# too. texts: sent as written; an option in none of these is checked like one (see _parse).
+# args: what the arguments without an option are, in order, the last one repeating:
+# "target" (a number, URL, branch, ...), "text", "file", "attach", "endpoint" or "unsent".
+Action = namedtuple("Action", "texts files attach unsent bools fields args")
+
+
+def _action(texts="", files="", attach="", unsent="", bools="", fields="", args="target"):
+    return Action(*(frozenset(v.split()) for v in (texts, files, attach, unsent)),
+                  frozenset(bools.split()) | {"--help"}, frozenset(fields.split()), args.split())
+
+
+_BODY = "-b --body"
+_TITLE = "-t --title"
+_BODY_FILE = "-F --body-file"
+_REPO = "-R --repo"
+_WEB = "-e --editor -w --web"
+_LAST = "--create-if-none --delete-last --edit-last --yes"
+_JSON = "--format -q --jq -t --template"  # how `gh project` prints its result
+
+ACTIONS = {
+    ("pr", "create"): _action(
+        f"{_TITLE} {_BODY} -T --template", f"{_BODY_FILE} --recover", "--attach",
+        f"{_REPO} -a --assignee -B --base -H --head -l --label -m --milestone -p --project -r --reviewer",
+        f"{_WEB} -d --draft --dry-run -f --fill --fill-first --fill-verbose --no-maintainer-edit"),
+    ("pr", "edit"): _action(
+        f"{_TITLE} {_BODY}", _BODY_FILE, "--attach",
+        f"{_REPO} -B --base -m --milestone --add-assignee --add-label --add-project --add-reviewer "
+        "--remove-assignee --remove-label --remove-project --remove-reviewer", "--remove-milestone"),
+    ("pr", "comment"): _action(_BODY, _BODY_FILE, "--attach", _REPO, f"{_WEB} {_LAST}"),
+    ("pr", "review"): _action(_BODY, _BODY_FILE, "--attach", _REPO,
+                              "-a --approve -c --comment -r --request-changes"),
+    ("pr", "close"): _action("-c --comment", unsent=_REPO, bools="-d --delete-branch"),
+    ("pr", "reopen"): _action("-c --comment", unsent=_REPO),
+    ("pr", "merge"): _action(
+        f"{_BODY} -t --subject -A --author-email", _BODY_FILE, unsent=f"{_REPO} --match-head-commit",
+        bools="--admin --auto -d --delete-branch --disable-auto -m --merge -r --rebase -s --squash"),
+    ("pr", "revert"): _action(f"{_TITLE} {_BODY}", _BODY_FILE, unsent=_REPO, bools="-d --draft"),
+    ("issue", "create"): _action(
+        f"{_TITLE} {_BODY} -T --template", f"{_BODY_FILE} --recover", "--attach",
+        f"{_REPO} -a --assignee --blocked-by --blocking -l --label -m --milestone --parent -p --project --type",
+        _WEB),
+    ("issue", "edit"): _action(
+        f"{_TITLE} {_BODY}", _BODY_FILE, "--attach",
+        f"{_REPO} --add-assignee --add-blocked-by --add-blocking --add-label --add-project --add-sub-issue "
+        "-m --milestone --parent --remove-assignee --remove-blocked-by --remove-blocking --remove-label "
+        "--remove-project --remove-sub-issue --type", "--remove-milestone --remove-parent --remove-type"),
+    ("issue", "comment"): _action(_BODY, _BODY_FILE, "--attach", _REPO, f"{_WEB} {_LAST}"),
+    ("issue", "close"): _action("-c --comment", unsent=f"{_REPO} --duplicate-of -r --reason"),
+    ("issue", "reopen"): _action("-c --comment", unsent=_REPO),
+    ("issue", "artifact create"): _action(f"{_BODY} --name", _BODY_FILE, "--attach", f"{_REPO} --type",
+                                          args="target attach"),
+    ("issue", "artifact edit"): _action(f"{_BODY} --name", _BODY_FILE, "--attach",
+                                        f"{_REPO} --restore-version"),
+    ("discussion", "create"): _action(f"{_TITLE} {_BODY}", _BODY_FILE,
+                                      unsent=f"{_REPO} -c --category -l --label"),
+    ("discussion", "edit"): _action(f"{_TITLE} {_BODY}", _BODY_FILE,
+                                    unsent=f"{_REPO} -c --category --add-label --remove-label"),
+    ("discussion", "comment"): _action(_BODY, _BODY_FILE, unsent=_REPO, bools="--delete --edit --yes"),
+    ("agent-task", "create"): _action(files="-F --from-file", unsent=f"{_REPO} -b --base -a --custom-agent",
+                                      bools="--follow", args="text"),
+    ("release", "edit"): _action(
+        f"{_TITLE} -n --notes --tag", "-F --notes-file", unsent=f"{_REPO} --target --discussion-category",
+        bools="--draft --latest --prerelease --verify-tag"),
+    ("gist", "create"): _action("-d --desc -f --filename", bools="-p --public -w --web", args="file"),
+    ("gist", "edit"): _action("-d --desc", "-a --add", unsent="-f --filename -r --remove", args="target file"),
+    ("gist", "rename"): _action(args="target unsent text"),
+    ("repo", "create"): _action(
+        "-d --description -h --homepage",
+        unsent="-g --gitignore --hash-algorithm -l --license -r --remote -s --source -t --team -p --template",
+        bools="--add-readme -c --clone --disable-issues --disable-wiki --include-all-branches --internal "
+              "--private --public --push", args="text"),
+    ("repo", "edit"): _action(
+        "-d --description -h --homepage --add-topic",
+        unsent="--default-branch --remove-topic --squash-merge-commit-message --visibility",
+        bools="--accept-visibility-change-consequences --allow-forking --allow-update-branch "
+              "--delete-branch-on-merge --enable-advanced-security --enable-auto-merge --enable-discussions "
+              "--enable-issues --enable-merge-commit --enable-projects --enable-rebase-merge "
+              "--enable-secret-scanning --enable-secret-scanning-push-protection --enable-squash-merge "
+              "--enable-wiki --template"),
+    ("repo", "rename"): _action(unsent=_REPO, bools="-y --yes", args="text"),
+    ("label", "create"): _action("-d --description", unsent=f"{_REPO} -c --color", bools="-f --force", args="text"),
+    ("label", "edit"): _action("-d --description -n --name", unsent=f"{_REPO} -c --color"),
+    ("variable", "set"): _action(
+        _BODY, "-f --env-file", unsent=f"{_REPO} -e --env -o --org -r --repos -v --visibility", args="text"),
+    ("project", "create"): _action("--title", unsent=f"{_JSON} --owner"),
+    ("project", "copy"): _action("--title", unsent=f"{_JSON} --source-owner --target-owner", bools="--drafts"),
+    ("project", "edit"): _action("--title -d --description --readme", unsent=f"{_JSON} --owner --visibility"),
+    ("project", "field-create"): _action("--name --single-select-options", unsent=f"{_JSON} --owner --data-type"),
+    ("project", "item-create"): _action("--title --body", unsent=f"{_JSON} --owner"),
+    ("project", "item-edit"): _action(
+        "--title --body --text --value",
+        unsent=f"{_JSON} --owner --date --field --field-id --id --iteration-id --number --project-id "
+               "--single-select-option-id --url", bools="--clear"),
+    ("api", ""): _action(
+        files="--input -F --field", fields="-f --raw-field -F --field",
+        unsent="--cache -H --header --hostname -q --jq -X --method -p --preview -t --template",
+        bools="--allow-escape-sequences -i --include --paginate --silent --slurp --verbose",
+        args="endpoint unsent"),
+}
+# These change a repository or what is distributed from it, whatever their text says.
+REFUSED = {
+    ("release", "create"): "`gh release create` creates a tag and publishes a release. Leave releases to the user.",
+    ("release", "upload"): "`gh release upload` changes the files of a release. Leave releases to the user.",
+    ("repo", "sync"): "`gh repo sync` updates a branch on the remote. Leave it to the user.",
+    **{("alias", a): "`gh alias` defines commands this gate cannot see. Leave aliases to the user."
+       for a in ("set", "import")},
+}
+GROUPS = {group for group, _ in {**ACTIONS, **REFUSED}}
+OTHER_NAMES = {"agent": "agent-task", "agents": "agent-task", "agent-tasks": "agent-task"}  # of a group
+NO_REPOSITORY = {("repo", "create"), *(a for a in ACTIONS if a[0] == "project")}
+LOOK = 64  # words looked at for the group and the action
 API_WRITES = re.compile(r"(^|/)repos/[^/]+/[^/]+/(git/|contents/|merges|branches/|releases|"
                         r"tags|pulls/\d+/merge|merge-upstream)")
 GRAPHQL_WRITES = re.compile(r"\b(createRef|updateRefs?|deleteRef|mergePullRequest|mergeBranch|"
                             r"createCommitOnBranch|enablePullRequestAutoMerge|"
                             r"updatePullRequestBranch)\b")
+IN_URL = re.compile(r"https?://([^/\s]+)/([^/\s]+)/([^/\s?#]+)")
 
 
-# texts: (option, value) pairs. files: the paths it reads, "-" for stdin.
-Post = namedtuple("Post", "group texts files repo endpoint")
+# texts: (option, value) pairs. files: the paths it reads, "-" for stdin. targets: what it
+# is about, as given. values: those of the other options, the last one of each.
+Post = namedtuple("Post", "group action texts files targets values")
+
+
+def _command(args):
+    """((group, action), index of each word of it in args), or (None, []). Options may come
+    before these words; gh takes the word after one it does not know here for its value."""
+    names, at, i = [], [], 0
+    while i < min(len(args), LOOK):
+        a = args[i]
+        if a == "--":
+            break
+        if a.startswith("-"):
+            alone = a in ("-h", "--help", "--version") or "=" in a or (a[1:2] != "-" and len(a) != 2)
+            i += 1 if alone else 2
+            continue
+        names.append(OTHER_NAMES.get(a, a) if not names else a)
+        at.append(i)
+        if names[0] not in GROUPS:
+            break
+        action = " ".join("create" if n == "new" else n for n in names[1:])
+        if (names[0], action) in ACTIONS or (names[0], action) in REFUSED:
+            return (names[0], action), at
+        if len(names) > 1 and names[1:] != ["artifact"]:
+            break
+        i += 1
+    return None, []
 
 
 def gh_subcommand(args):
     """(group, action) when args post text or change a repository, else None."""
-    if not args or args[0] not in GH_TEXT:
+    return _command(args)[0]
+
+
+def split_attached(value, cwd):
+    """(file, text) of `<file>#<text>`, as gh splits it: the longest file that exists."""
+    ends = [len(value), *(m.start() for m in reversed(list(re.finditer("#", value))) if m.start())]
+    for end in ends:
+        if os.path.exists(os.path.join(cwd, value[:end])):
+            break
+    else:
+        end = ends[1] if len(ends) > 1 else ends[0]
+    return value[:end], value[end + 1:]
+
+
+def _parse(action, args):
+    """[(option, value)] in order; an argument without an option has None for the option,
+    and an option without a value has None for the value."""
+    takes = action.texts | action.files | action.attach | action.unsent | action.fields
+    found, i = [], 0
+    while i < len(args):
+        a = args[i]
+        i += 1
+        if a == "--":
+            return found + [(None, b) for b in args[i:]]
+        if a == "-" or not a.startswith("-"):
+            found.append((None, a))
+            continue
+        after = args[i] if i < len(args) else None
+        if a.startswith("--"):
+            name, given, value = a.partition("=")
+            if name in action.bools:
+                found.append((name, None))
+            elif given:
+                found.append((name, value))
+            else:
+                # The word after an option this table lacks may be its text or the next
+                # option, so it is read as both.
+                found.append((name, after or ""))
+                i += name in takes
+            continue
+        letters, sure = a[1:], True
+        while letters:  # -dF file, -dbTEXT, -d=false
+            name, letters = "-" + letters[0], letters[1:]
+            if name in action.bools:
+                found.append((name, None))
+                if letters.startswith("="):
+                    break
+            elif name in takes:
+                found.append((name, letters.removeprefix("=") if letters else after or ""))
+                i += sure and not letters
+                break
+            else:
+                found.append((name, letters or after or ""))
+                sure = False  # what follows may be its value, so it takes no word with it
+    return found
+
+
+def _options(args):
+    """(group, action), its Action and its options, or None when args are not a post."""
+    sub, at = _command(args)
+    if sub not in ACTIONS:
         return None
-    actions = GH_TEXT[args[0]]
-    if actions is None:
-        return args[0], ""
-    if len(args) > 1 and args[1] in actions:
-        return args[0], args[1]
-    return None
+    action = ACTIONS[sub]
+    return sub, action, _parse(action, [a for i, a in enumerate(args) if i not in at])
+
+
+def _method(action, options):
+    """The method of a `gh api` call."""
+    given = [v.upper() for k, v in options if k in ("-X", "--method")]
+    return given[-1] if given else "POST" if any(
+        k in action.fields or k == "--input" for k, _ in options) else "GET"
 
 
 def writes(args):
@@ -69,102 +249,108 @@ def writes(args):
     sub = gh_subcommand(args)
     if not sub or sub[0] != "api":
         return bool(sub)
-    method, fields = None, False
-    for i, a in enumerate(args):
-        name, _, value = a.partition("=")
-        if a[:2] in ("-f", "-F") or name in ("--raw-field", "--field", "--input"):
-            fields = True
-        elif a[:2] == "-X" or name == "--method":
-            value = a[2:] if a[:2] == "-X" else value
-            method = (value or "".join(args[i + 1:i + 2])).lstrip("=").upper()
-    return method != "GET" if method else fields
+    _, action, options = _options(args)
+    return _method(action, options) != "GET"
 
 
-def read_post(args):
+def read_post(args, cwd="."):
     """The Post that args make, or None. Denies what changes a repository like a push."""
     sub = gh_subcommand(args)
     if not sub:
         return None
-    group, action = sub
-    if (group, action) == ("release", "create"):
-        raise Deny("`gh release create` creates a tag and publishes a release. Leave releases "
-                   "to the user.")
-    if (group, action) == ("repo", "sync"):
-        raise Deny("`gh repo sync` updates a branch on the remote. Leave it to the user.")
-    if group == "alias":
-        raise Deny("`gh alias` defines commands this gate cannot see. Leave aliases to the user.")
-    text_flags = TEXT_FLAGS[group]
-    texts, files, repo, endpoint, method, fields = [], [], None, None, None, False
-    i = 1 if group == "api" else 2
-    while i < len(args):
-        a = args[i]
-        if a.startswith("--") and "=" in a:
-            name, value, step = *a.split("=", 1), 1
-        elif len(a) > 2 and a[0] == "-" and a[1] != "-":
-            name, value, step = a[:2], a[2:], 1  # -bTEXT
-        else:
-            name, value, step = a, (args[i + 1] if i + 1 < len(args) else ""), 2
-        if group == "api" and name in API_TEXT | API_FIELD:
-            fields = True
+    if sub in REFUSED:
+        raise Deny(REFUSED[sub])
+    _, action, options = _options(args)
+    texts, files, targets, values, count = [], [], [], {}, 0
+
+    def attach(where, value):
+        path, text = split_attached(value, cwd)
+        files.append(path)
+        texts.append((where, text or os.path.basename(path)))
+
+    for name, value in options:
+        if name is None:
+            kind = action.args[min(count, len(action.args) - 1)]
+            count += 1
+            if kind == "text":
+                texts.append(("argument", value))
+            elif kind == "file":
+                files.append(value)
+                if value != "-":
+                    texts.append(("file name", os.path.basename(value)))
+            elif kind == "attach" and not re.match(r"https?://", value):
+                attach("argument", value)
+            elif kind == "attach":
+                texts.append(("argument", value))
+            elif kind != "unsent":
+                targets.append(value)
+        elif value is None:
+            continue
+        elif name in action.fields:
             field = value.partition("=")[2]
-            if name in API_FIELD and field.startswith("@"):
+            if name in action.files and field.startswith("@"):
                 files.append(field[1:])
             else:
                 texts.append((name, field))
-        elif action == "review" and a in ("-c", "--comment"):
-            step = 1  # takes no value here: the text is in `--body`
-        elif name in text_flags:
-            texts.append((name, value))
-        elif name in FILE_FLAGS or (name == "-F" and group != "api"):
+        elif name in action.files:
             files.append(value)
-        elif name in VALUE_FLAGS:
-            if name in ("-R", "--repo"):
-                repo = value
-            elif name in ("-X", "--method"):
-                method = value.upper()
-            if step == 2 and value.startswith("-"):
-                step = 1  # a boolean spelled like a value flag (`gh pr merge -m -b ...`)
-        elif a.startswith("-"):
-            step = 1
+        elif name in action.attach:
+            attach(name, value)
+        elif name in action.unsent:
+            values[name] = value
         else:
-            if group == "api" and endpoint is None and " " not in a:
-                endpoint = a
-            elif group == "gist":
-                files.append(a)
-            step = 1
-        i += step
+            texts.append((name, value))
 
-    if group == "api":
-        if API_WRITES.search(endpoint or "") and (fields or (method or "GET") != "GET"):
-            raise Deny("This `gh api` call changes refs, contents, merges or releases of a "
-                       "repository, the way a push would. Leave it to the user.")
-    return Post(group, texts, files, repo, endpoint)
+    named = {k for k, _ in options}
+    if (sub == ("gist", "create") and not files) or (
+            sub == ("variable", "set") and not files and not named & {"-b", "--body"}):
+        files.append("-")  # read without being asked to
+    if sub[0] == "api" and API_WRITES.search((targets or [""])[0]) and _method(action, options) != "GET":
+        raise Deny("This `gh api` call changes refs, contents, merges or releases of a "
+                   "repository, the way a push would. Leave it to the user.")
+    return Post(*sub, texts, files, targets, values)
+
+
+def destinations(post, cwd, gh_repo=None):
+    """Where a post goes, each as host/owner/repository or a remote's URL. "" = unknown, so
+    nothing is exempt there. `gh_repo`: a GH_REPO set for this command."""
+    def value(*names):
+        return next((post.values[n] for n in names if post.values.get(n)), None)
+
+    if post.group == "gist":
+        return ["gist.github.com"]
+    if (post.group, post.action) in NO_REPOSITORY or value("-o", "--org"):
+        return [""]
+    if post.group == "api":
+        endpoint = (post.targets or [""])[0]
+        m = re.match(r"/?repos/([^/{}]+)/([^/{}]+)", endpoint)
+        if m:
+            return [f"github.com/{m.group(1)}/{m.group(2)}"]
+        if not re.match(r"/?repos/\{owner\}/\{repo\}", endpoint):
+            return [""]  # graphql, user, orgs, ...
+    urls = [IN_URL.match(t) for t in post.targets]
+    found = ["/".join(m.groups()) for m in urls if m]
+    if found and all(urls):
+        return found
+    repo = value("-R", "--repo") or gh_repo or os.environ.get("GH_REPO")
+    if (post.group, post.action) == ("repo", "edit") and post.targets:
+        repo = post.targets[0]
+    if repo:
+        return [*found, repo if repo.count("/") >= 2 else f"github.com/{repo}"]
+    return [*found, git_out(cwd, "remote", "get-url", "origin") or ""]
 
 
 def check_texts(post, texts, cwd, gh_repo=None):
-    """Deny when a (where, text) pair of `texts` may not go to the post's destination.
-    `gh_repo`: a GH_REPO set for this command."""
-    group, endpoint = post.group, post.endpoint
-    if group == "api" and (endpoint or "").strip("/") == "graphql":
+    """Deny when a (where, text) pair of `texts` may not go to one of the destinations."""
+    group = post.group
+    if group == "api" and (post.targets or [""])[0].strip("/") == "graphql":
         if any(re.search(r"\bmutation\b", t) and GRAPHQL_WRITES.search(t) for _, t in texts):
             raise Deny("This GraphQL mutation changes refs or merges pull requests, the way a "
                        "push would. Leave it to the user.")
-
-    repo = post.repo or gh_repo or os.environ.get("GH_REPO")
-    m = re.match(r"/?repos/([^/{}]+)/([^/{}]+)", endpoint or "")
-    if repo:
-        destination = repo if repo.count("/") >= 2 else f"github.com/{repo}"
-    elif m:
-        destination = f"github.com/{m.group(1)}/{m.group(2)}"
-    elif group == "gist":
-        destination = "gist.github.com"
-    elif group == "api" and not re.match(r"/?repos/\{owner\}/\{repo\}", endpoint or ""):
-        destination = ""  # graphql, user, orgs, ...: unknown, so nothing is exempt
-    else:
-        destination = git_out(cwd, "remote", "get-url", "origin") or ""
-    patterns = content_patterns(destination)
-    for where, text in texts:
-        label = first_hit(text, patterns)
-        if label:
-            raise Deny(f"The {where} text that `gh {group}` would post matches {label}. "
-                       "Rewrite it before posting.")
+    for destination in dict.fromkeys(destinations(post, cwd, gh_repo)):
+        patterns = content_patterns(destination)
+        for where, text in texts:
+            label = first_hit(text, patterns)
+            if label:
+                raise Deny(f"The {where} text that `gh {group}` would post matches {label}. "
+                           "Rewrite it before posting.")

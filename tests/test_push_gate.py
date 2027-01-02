@@ -756,6 +756,167 @@ def test_gh_repository_changes():
          gh_setup("hi"))
 
 
+# How gh itself reads its arguments (cobra and pflag). H stands for the text or file name.
+GH_ARGUMENTS = (
+    # options before the group or the action
+    "gh pr -R o/r comment 1 -b H", "gh -R o/r pr comment 1 -b H", "gh --repo=o/r issue comment 1 -b H",
+    "gh pr --repo o/r comment 1 -b H", "gh pr -Ro/r comment 1 -b H",
+    # other names of an action
+    "gh pr new -t x -b H", "gh issue new -t H", "gh gist new body.md", "gh repo new o/x --public -d H",
+    "gh pr -R o/r new -t H",
+    # short options joined into one word
+    "gh pr create -t x -dF body.md", "gh pr create -t x -dbH", "gh pr create -dtH -b x", "gh pr create -t x -db H",
+    "gh pr create -t x -fdF=body.md", "gh pr merge 1 -sdb H", "gh pr review 1 -ab H", "gh label create x -fd H",
+    # an option that takes no value here does not hide what follows
+    "gh gist create -p body.md", "gh gist create -w body.md", "gh gist create -pw body.md",
+    "gh gist create --public body.md", "gh pr create -t x -f -b H", "gh repo create o/x -c -d H",
+    "gh pr create -t x --draft=false -b H",
+    # a value may look like an option
+    "gh pr create -t x -l -b -b H", "gh pr create -b --title -t H",
+    # texts that were not read
+    "gh project item-edit --id x --text H", "gh project item-edit --id x --field Status --value H",
+    "gh label create H", "gh label edit bug -n H", "gh label edit bug --name=H", "gh repo edit --add-topic H",
+    "gh repo create H --public", "gh release edit v1 --tag H", "gh gist create -f H body.txt",
+    # files that were not read
+    "gh pr create -t x -b x --attach body.md", "gh pr comment 1 --attach 'body.txt#H'",
+    "gh issue comment 1 --attach=body.md", "gh pr comment 1 --attach 'body.txt#a#H'",
+    "gh issue create --recover body.md", "gh variable set NAME -f body.md", "gh variable set NAME --env-file=body.md",
+    "gh gist edit 0123abcd -a body.md", "gh gist edit 0123abcd body.md",
+    # gh api
+    "gh api -if body=H repos/o/r/issues", "gh api -iXPOST repos/o/r/issues -fbody=H",
+    "gh api repos/o/r/issues -iF body=@body.md", "gh api --silent repos/o/r/issues --raw-field body=H",
+    # an option this gate does not know
+    "gh pr create -t x --brand-new H", "gh pr create -t x --brand-new=H", "gh pr create -t x --brand-new -b H",
+    "gh pr create -t x --brand-new -F body.md", "gh pr create -t x -dZb H", "gh pr create -t x -Z H",
+    "gh pr create -t x -ZH",
+    "gh pr create -t x -Zo/a -b H", "gh pr create -t x -Zl --body=H",
+    # after `--` everything is an argument
+    "gh gist create -- body.md", "gh label create -- H",
+)
+
+
+def test_gh_arguments():
+    def setup(body, then=gh_setup):
+        def run(repo):
+            then(body)(repo)
+            repo.write("body.md", body)
+            repo.write("body.txt", "hi")
+        return run
+    for cmd in GH_ARGUMENTS:
+        case(f"denied: {cmd}", cmd.replace("H", "secret-handle"), 2, setup("by secret-handle"))
+        case(f"denied, wrapper in force: {cmd}", cmd.replace("H", "secret-handle"), 2,
+             setup("by secret-handle", lambda _: wrapped()))
+        case(f"allowed: clean: {cmd}", cmd.replace("H", "clean"), 0, setup("hi"))
+
+
+def test_gh_what_is_not_sent():
+    """Names of files here, filters and the like are not part of a post. D stands for a
+    folder whose name would be denied in a text."""
+    def setup(repo):
+        gh_setup("hi")(repo)
+        os.mkdir(os.path.join(repo.work, "secret-handle"))
+        repo.write("secret-handle/body.md", "hi")
+    for cmd in ("gh pr create -t x -F D/body.md", "gh pr create -t x -dF D/body.md", "gh pr create -t x -dF=D/body.md",
+                "gh gist create -p D/body.md", "gh gist create -p=true D/body.md", "gh gist create --public D/body.md",
+                "gh gist create --public=true D/body.md", "gh pr comment 1 --attach D/body.md",
+                "gh gist edit 0123abcd -a D/body.md", "gh gist edit 0123abcd -r secret-handle.md -d hi",
+                "gh project item-create 1 --owner o --title x --jq .secret-handle",
+                "gh repo create o/x --public -s D", "gh repo create o/x --public --source D",
+                "gh api repos/o/r/issues -f a=b --jq .secret-handle", "gh variable set NAME -b hi",
+                "gh pr comment feat/secret-handle -b hi", "gh pr edit 1 --remove-label secret-handle"):
+        case(f"allowed: {cmd}", cmd.replace("D", "secret-handle") if "D/" in cmd or cmd.endswith(" D") else cmd,
+             0, setup)
+    for cmd in ("gh pr view -R o/r 1", "gh pr -R o/r view 1", "gh -R o/r pr list --search secret-handle",
+                "gh discussion view 1", "gh discussion list --search secret-handle", "gh agent-task list",
+                "gh issue artifact list 1", "gh release download v1", "gh project list --owner secret-handle"):
+        case(f"allowed: a read: {cmd}", cmd, 0, gh_setup())
+
+
+def test_gh_destination_in_the_arguments():
+    """A post goes where its arguments say, whatever repository the command runs in."""
+    url = "https://github.com/{}/{}/1"
+    skip = gh_setup("secret-handle", skip=SKIP_ORIGIN)
+    for name, cmd, expected in (
+            ("a pull request by URL", f"gh pr comment {url.format('o/public', 'pull')} -b secret-handle", 2),
+            ("the same after the text", f"gh pr comment -b secret-handle {url.format('o/public', 'pull')}", 2),
+            ("an issue by URL", f"gh issue comment {url.format('o/public', 'issues')} -F body.md", 2),
+            ("a URL wins over -R", f"gh pr edit -R someone/private {url.format('o/public', 'pull')} -t secret-handle", 2),
+            ("one public issue of two", f"gh issue edit 1 {url.format('o/public', 'issues')} -t secret-handle", 2),
+            ("a discussion by URL", f"gh discussion comment {url.format('o/public', 'discussions')} -b secret-handle", 2),
+            ("a skipped repository by URL", f"gh pr comment {url.format('someone/private', 'pull')} -b secret-handle", 0),
+            ("gh repo edit", "gh repo edit o/public -d secret-handle", 2),
+            ("gh repo edit of a skipped repository", "gh repo edit someone/private -d secret-handle", 0),
+            ("gh repo edit of origin", "gh repo edit -d secret-handle", 0),
+            ("gh repo create", "gh repo create o/new --public -d secret-handle", 2),
+            ("a project", "gh project item-create 1 --owner o --title secret-handle", 2),
+            ("a variable of an organization", "gh variable set NAME -o o -b secret-handle", 2),
+            ("-R before the action", "gh pr -R o/public comment 1 -b secret-handle", 2),
+            ("a skipped repository by -R before the action", "gh pr -R someone/private comment 1 -b secret-handle", 0),
+            ("a number", "gh pr comment 1 -b secret-handle", 0)):
+        case(f"{'denied' if expected else 'allowed'}, from a skipped origin: {name}", cmd, expected, skip)
+    case("allowed: from a public origin to a skipped repository by URL",
+         f"gh pr comment {url.format('someone/private', 'pull')} -b secret-handle", 0,
+         gh_setup(skip=[r"someone/private"]))
+
+
+def test_gh_destination_mixed():
+    """A number next to a URL is one of the repository the command runs in."""
+    case("denied: a public origin and a skipped repository by URL",
+         "gh issue edit https://github.com/someone/private/issues/1 2 -t secret-handle", 2,
+         gh_setup(skip=[r"someone/private"]))
+    case("denied: a public repository by URL and a skipped one by -R",
+         "gh issue edit https://github.com/o/public/issues/1 2 -R someone/private -t secret-handle", 2,
+         gh_setup(skip=[r"someone/private"]))
+
+
+def test_gh_destination_of_api():
+    for endpoint, expected in (("graphql", 2), ("user", 2), ("repos/{owner}/{repo}/issues", 0),
+                               ("repos/someone/private/issues", 0), ("/repos/o/public/issues", 2)):
+        case(f"{'denied' if expected else 'allowed'}, from a skipped origin: gh api {endpoint}",
+             f"gh api '{endpoint}' -f body=secret-handle", expected, gh_setup(skip=SKIP_ORIGIN))
+    case("denied: GH_REPO does not change where gh api posts",
+         "GH_REPO=someone/private gh api repos/o/public/issues -f body=secret-handle", 2, gh_setup(skip=SKIP_ORIGIN))
+
+
+# Posts that 0.4.0 did not know.
+NEW_POSTS = (
+    "gh discussion create -t x -c General -b H", "gh discussion create -t H", "gh discussion comment 1 -F body.md",
+    "gh discussion edit 1 --title H", "gh pr revert 1 -b H", "gh pr revert 1 -dF body.md",
+    "gh issue artifact create 1 -b H", "gh issue artifact new 1 body.md", "gh issue artifact create 1 'body.txt#H'",
+    "gh issue artifact edit 1 2 --name H", "gh issue -R o/r artifact create 1 -F body.md",
+    "gh agent-task create H", "gh agent-task create -F body.md", "gh agent create H", "gh agents create H",
+    "gh agent-tasks create H", "gh project copy 1 --title H", "gh project field-create 1 --name H --data-type TEXT",
+    "gh project field-create 1 --name x --single-select-options a,H", "gh gist rename 0123abcd a.md H",
+    "gh repo rename H -y",
+)
+
+
+def test_gh_new_posts():
+    for cmd in NEW_POSTS:
+        for name, setup in (("", gh_setup("secret-handle")), (", wrapper in force", wrapped())):
+            def with_file(repo, setup=setup):
+                setup(repo)
+                repo.write("body.txt", "hi")
+            case(f"denied: {cmd}{name}", cmd.replace("H", "secret-handle"), 2, with_file)
+
+        def clean(repo):
+            gh_setup("hi")(repo)
+            repo.write("body.txt", "hi")
+        case(f"allowed: clean: {cmd}", cmd.replace("H", "clean"), 0, clean)
+    case("denied: a discussion from a pipe", "cat body.md | gh discussion comment 1 -F -", 2, gh_setup("hi"))
+    for cmd in ("gh release upload v1 a.zip", "gh release -R o/r upload v1 a.zip --clobber", "gh release new v1",
+                "gh -R o/r repo sync", "gh alias -h x set y 'pr view'"):
+        if "alias" not in cmd:
+            case(f"denied: {cmd}", cmd, 2, gh_setup())
+
+
+def test_gh_posts_inside_other_commands():
+    for cmd in ("bash -ec '/usr/bin/gh pr comment 1 -b hi'", "echo 1 | xargs gh -R o/r pr comment -b hi",
+                "bash -ec 'gh -R o/r pr comment 1 -b hi'", "sudo gh discussion create -t x -b hi",
+                "echo 1 | xargs gh discussion comment -b hi", "bash -ec 'gh agent-task create hi'"):
+        case(f"denied: {cmd}", cmd, 2, gh_setup())
+
+
 # --------------------------------------------------- with the gh wrapper in force
 
 def wrapped(session="s-1", wrapper=WRAPPER, **config):

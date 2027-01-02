@@ -72,7 +72,8 @@ sys.path.insert(0, os.path.join(os.path.dirname(os.path.abspath(__file__)), "lib
 import gh_wrapper  # noqa: E402
 import git_hooks  # noqa: E402
 from ccguard_content import Deny, gh_wrapper_enabled, git_out, set_budget  # noqa: E402
-from gh_posts import MAX_FILE, check_texts, gh_subcommand, read_post, writes  # noqa: E402
+from gh_posts import (GROUPS, MAX_FILE, OTHER_NAMES, check_texts, gh_subcommand,  # noqa: E402
+                      read_post, writes)
 
 GIT_HOOKS = git_hooks.TARGET
 MAX_DEPTH = 3
@@ -445,8 +446,8 @@ def check_gate_active(dirs):
 
 HOW_TO_POST = ("Write the text to a file in an earlier, separate call, then pass its absolute "
                "path written out, without a variable.")
-GH_WRAPPED = re.compile(r"(^|[\s;&|(`$'\"])gh\s+(pr|issue|release|gist|api|repo|label|"
-                        r"variable|project|alias)\b")
+GH_WRAPPED = re.compile(r"(^|[\s;&|(`$'\"/])gh\s+(-\S+\s+([^\s-]\S*\s+)?){0,8}(%s)\b"
+                        % "|".join(sorted({*GROUPS, *OTHER_NAMES}, key=len, reverse=True)))
 
 
 # in_force: the gh wrapper runs as `gh` in this session. sees: it surely does for the gh
@@ -547,7 +548,7 @@ def stop_leaving():
 def check_gh(cwd, args, inputs, bodies, stdin_read, assigns, substituted):
     """`bodies`: every heredoc of the command, all checked, since one may rewrite a file
     this post reads. `stdin_read`: stdin is one of them, or one of the files `inputs`."""
-    post = read_post(args)
+    post = read_post(args, cwd)
     if not post:
         return
     group, texts, files = post.group, post.texts, [*inputs, *post.files]
