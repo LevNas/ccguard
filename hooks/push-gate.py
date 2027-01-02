@@ -10,7 +10,10 @@ gate runs:
   core.hooksPath (reading it is fine), clearing CLAUDECODE (the gate acts
   only when it is 1) or the environment around git, overriding HOME /
   XDG_CONFIG_HOME / GIT_CONFIG_* around a push, `git send-pack`, a push
-  through sudo, and writes to the ccguard config, plugin or gh wrapper records;
+  through sudo, and writes to the ccguard config, plugin or gh wrapper records.
+  git started by another command (`timeout 60 git ...`) is judged the same. The
+  first two are also denied by their text alone, heredoc bodies and comments
+  aside, since the parser here does not see every command the shell runs;
 - before every Bash command, rewrites the ccguard git hooks where they
   differ from this version's text (lib/git_hooks.py), and denies that one
   command unless the only difference was the gate path in pre-push or the
@@ -426,6 +429,56 @@ def check_git_config(args):
                    "That setting is the user's.")
 
 
+# For the text check below. `2>&1` and `&>` do not end a command.
+COMMAND_END = re.compile(r"[\n;|]|(?<![<>])&(?!>)")
+PUSH = re.compile(r"\bpush\b")
+NO_VERIFY = re.compile(r"[\s'\"]--no-v(?!erbose)")
+HOOKS_KEY = re.compile(r"hooks-?path", re.I)
+KEY_OF_OPTION = re.compile(r"\s(-c|--config-env)[\s='\"]*(core\.)?$", re.I)
+CONFIG_SETS = re.compile(r"\s(--unset(-all)?|--add|--replace-all|set|unset)\s")
+CONFIG_READS = re.compile(r"\s(--get[\w-]*|--list|-l|get|list)\s")
+# A value after the key; not a redirection, a comment, or the end of a substitution.
+CONFIG_VALUE = re.compile(r"[ \t]+(?!\d*[<>])[^\s#)`]")
+QUOTED_VALUE = re.compile(r"\\?['\"]" + CONFIG_VALUE.pattern)
+
+
+def takes_gate_out(text):
+    """Whether one command's text skips the hooks of a push or sets core.hooksPath. Each
+    search goes on from the one before, so the time grows with the length only."""
+    git = GIT.search(text)
+    if not git:
+        return False
+    push = PUSH.search(text, git.end())
+    if push and NO_VERIFY.search(text, push.end()):
+        return True
+    key = HOOKS_KEY.search(text, git.end())
+    if not key:
+        return False
+    before = text[git.end():key.start()]
+    if KEY_OF_OPTION.search(before[-40:]):
+        return True
+    if not re.search(r"\bconfig\b", before):
+        return False
+    value = QUOTED_VALUE if before.endswith(("'core.", '"core.')) else CONFIG_VALUE
+    return bool(CONFIG_SETS.search(before) or (
+        not CONFIG_READS.search(before) and value.match(text, key.end())))
+
+
+def check_gate_bypass(plain, found, first):
+    """The same settings as check_git(), by text alone: the parser takes some commands that
+    the shell runs for something else (a string for `bash -lc` or `ssh`, a case pattern in
+    `$(...)`, an apostrophe in a comment). `plain`: the command, comments blanked and
+    without heredoc bodies. `found`, `first`: as from split_heredocs(). A heredoc whose
+    operator was blanked was in a comment, so its body is commands."""
+    read = {int(n) for n in HEREDOC_READ.findall(plain)}
+    texts = [plain, *(body for n, (body, _) in enumerate(found, first) if n not in read)]
+    if any(takes_gate_out(part) for text in texts for part in COMMAND_END.split(text)):
+        raise Deny("`git push --no-verify` and a change to core.hooksPath take the pre-push gate "
+                   "out. Push without the option; the setting is the user's. If the command only "
+                   "mentions them, put that text in a heredoc with a quoted delimiter (<<'EOF') "
+                   "or a file (git commit -F <file>), and search with the Grep tool.")
+
+
 def check_gate_active(dirs):
     target = os.path.realpath(GIT_HOOKS)
     for d in dict.fromkeys(dirs):
@@ -674,6 +727,7 @@ def check(command, cwd, depth=0, outer=()):
     stripped = stripped.replace("\\\n", "")
     bodies = [*outer, *(body for body, _ in found)]
     quoted, plain = substitutions(stripped)
+    check_gate_bypass(plain, found, len(outer))
     # A substitution runs where the command it is part of runs; one in a heredoc body,
     # where the command that reads the heredoc does.
     waiting = list(quoted)
@@ -722,13 +776,18 @@ def check(command, cwd, depth=0, outer=()):
         elif name == "eval" and depth < MAX_DEPTH:
             pushes += check(" ".join(cmd[1:]), here, depth + 1, bodies)
         else:
-            names = [name_of(w) for w in cmd]
+            names, gits = [name_of(w) for w in cmd], 0
             for k, n in enumerate(names):
-                if n == "git" and "push" in cmd[k + 1:]:
-                    if name in SWITCH_USER:
+                if n == "git":
+                    before = len(pushes)
+                    gits += 1
+                    if gits <= 5:  # prose may have thousands
+                        check_git(*split_git(cmd[k:], here), pushes)
+                    if "push" in cmd[k + 1:] and not any(map(os.path.isdir, pushes[before:])):
+                        pushes.append(here)  # also for the `{}` of `git -C {} push`
+                    if len(pushes) > before and name in SWITCH_USER:
                         raise Deny(f"A push through `{name}` runs without your git config, so "
                                    "the pre-push gate does not run. Push as yourself.")
-                    pushes.append(here)
                 if (n == "gh" and gh_subcommand(cmd[k + 1:])) or GH_WRAPPED.search(cmd[k]):
                     why = (f"A `gh` post runs inside `{cmd[0]}`, where the gate cannot check "
                            "it. Run it as a plain command of its own.")
