@@ -2,6 +2,38 @@
 
 All notable changes to this project will be documented in this file.
 
+## [0.5.3] - 2027-01-02
+
+`--no-verify` makes git skip the pre-push gate, so a push with it that ccguard does not notice
+is not checked at all, tokens and keys included.
+
+### Fixed
+- **`git push --no-verify` went through when another command started git**, as in
+  `timeout 60 git push --no-verify`, and so did a change to `core.hooksPath`. The same with
+  `nice`, `xargs`, `nix develop -c`, `find -exec` and others, and in the string of
+  `bash -lc '...'`, `timeout 60 bash -c '...'` or `ssh <host> '...'`. Without the option such a
+  push was checked by the pre-push gate all along.
+- The same two in forms 10 to 17 of #7, which the shell runs and ccguard's parser takes for
+  something else: a `case` inside `"$(...)"`, `<(...)`, a heredoc sign in a comment, comments with
+  an apostrophe inside parentheses, and some zsh forms.
+- `timeout 60 git -C <repository> push` is checked for that repository's gate, not for the one
+  of the current directory.
+
+### Changed
+- `git push --no-verify` and a change to `core.hooksPath` are denied by their text, wherever in
+  the command they stand, except in heredoc bodies and comments. **A command that only mentions
+  them is denied as well**: `git commit -m 'never git push --no-verify'`,
+  `grep 'git push --no-verify' README.md`. The denial says how to write these.
+- The denial for ccguard's own files says what was matched and how to read them. It said the
+  command "would change" them, also of one that only reads. What is denied is the same.
+
+### Known
+- Not seen: `git push --no-verify` with `git` in a variable, in a heredoc given to a shell
+  (`bash <<'EOF'`), or in a script file.
+- In forms 10 and 12 to 17 of #7, a push with another `HOME` or git config, or `git send-pack`,
+  may still not be seen. Without the gh wrapper, neither is a gh post in forms 10, 12 and 16.
+- Not tried on macOS, with GitHub Enterprise, or with Claude's PowerShell tool.
+
 ## [0.5.2] - 2027-01-02
 
 ### Fixed
