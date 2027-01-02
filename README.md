@@ -79,6 +79,16 @@ search with the Grep tool. In the same way, a command that names ccguard's confi
 files counts as a write when it has a `>` (also `2>&1`) or a program such as `python3` anywhere.
 To read them, use the Read tool, or `ls`, `grep` or `jq` in a call of its own.
 
+A `git push --no-verify` or a change to `core.hooksPath` is still not seen in these forms, all rare:
+
+- On the line after a comment that ends in a backslash, when that comment itself follows a
+  continued line (`ls \`, then `# note \`, then the command).
+- On the lines after a `<<` that is no heredoc, if a line with just its delimiter follows:
+  `<<X` inside a longer string (`echo 'see <<X there'`), or a shift with spaces or more terms
+  (`$(( 1<<n ))`, `$((1<<n | 1))`).
+- A change to `core.hooksPath` with a redirection between the key and the value, in the string of
+  `bash -lc` or `ssh`: `bash -lc 'git config core.hooksPath 2>/dev/null /x'`.
+
 The hooks directory is checked by its content instead of by command text: before every Bash
 command, ccguard rewrites any hook that differs from what it writes, is missing or is not
 executable, and denies that one command, naming the hooks. A `pre-push` that differs only
@@ -98,9 +108,10 @@ stay here or to name something that exists: a path, a branch, a label to add, a 
 Text that cannot be read first — stdin from a pipe, `$(...)`, backticks, a file that is not
 there yet, a path in a shell variable — is denied, as is a gh post wrapped in another command.
 A post is not seen where ccguard reads the command differently from the shell: in a `case` inside
-`"$(...)"`, after a heredoc sign in a comment, or in `"$(...)"` after `(( 2 #1 ))`. The gh wrapper
-below sees those. What works: write the text to a file in an earlier call, then pass its
-absolute path written out. Stdin is read from the post's own heredoc, a plain
+`"$(...)"`, after a heredoc sign in a comment, in `"$(...)"` after `(( 2 #1 ))`, in the first two
+forms listed above, or after any other `<<` that is no heredoc (`echo '<<X'`, `$((1<<n))`) if a
+line with its delimiter follows. The gh wrapper below sees those. What works: write the text to
+a file in an earlier call, then pass its absolute path written out. Stdin is read from the post's own heredoc, a plain
 `cat <<'EOF' |` before it, or `< file`. The destination is the gist site for a gist,
 the repository that a `gh api` endpoint or `gh repo edit` names, or else the first of these: a
 URL in the arguments, the last `-R`, `GH_REPO`, the remote gh would take. That is the one chosen
@@ -179,8 +190,8 @@ message cannot spread the value it caught.
 - **Threat model**: ccguard stops a cooperating agent's mistakes and shortcuts. It is not a
   sandbox: an agent with a shell that is set on defeating it can. Not seen, for example, is
   `git push --no-verify` in a script file, in a heredoc given to a shell (`bash <<'EOF'`), or
-  with `git` in a variable. For a public repository, server-side branch protection
-  on the default branch and GitHub push protection are the real guarantee; keep them on,
+  with `git` in a variable; more forms are listed above. For a public repository, server-side
+  branch protection on the default branch and GitHub push protection are the real guarantee; keep them on,
   and keep the permission deny rules as another layer.
 - **Side effects of a global `core.hooksPath`**: every git hook call starts a small shell
   that looks for the repository's own hook, a few milliseconds each. The pre-commit
