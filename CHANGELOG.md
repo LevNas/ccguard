@@ -2,6 +2,67 @@
 
 All notable changes to this project will be documented in this file.
 
+## [0.5.0] - 2027-01-02
+
+What a `gh` command would post is now read the way gh itself reads its arguments, for both the
+text check and the gh wrapper (#7). Everything in them is checked but what is known not to be
+sent; before, only what was known to be sent was, so anything left out of the list went
+through.
+
+### Fixed
+- **A URL names the destination.** `gh pr comment https://github.com/<owner>/<repo>/pull/1`, run
+  in a repository listed in `skip_remotes`, was taken for a post to that repository, so private
+  identifiers were let through to another one. The same for `gh repo edit <repo>`,
+  `gh repo create`, `gh project`, `gh variable set --org`, and `GH_REPO` next to a `gh api`
+  endpoint that names a repository.
+- Options before the action or the group: `gh pr -R <repo> comment`, `gh -R <repo> pr comment`.
+- Other names of an action: `gh pr new`, `gh issue new`, `gh gist new`, `gh repo new`.
+- Short options joined into one word: `gh pr create -dF <file>`, `gh pr review 1 -ab "<text>"`,
+  `gh api -if body="<text>"`. The last was also taken for a read.
+- An option that takes a value in one command and none in another no longer hides what follows:
+  `gh gist create -p <file>` was not checked without the wrapper.
+- Texts that were not read: `gh project item-edit --text` and `--value`, the name of a label,
+  repository or gist file, `--add-topic`, `gh release edit --tag`.
+- Files that were not read: `--attach` (and its `#<text>`) and `--recover`. Without the wrapper
+  also `gh variable set --env-file`, and the stdin that `gh gist create` and `gh variable set`
+  read when they name no file or text.
+- `gh` by its path inside another command: `bash -ec '/usr/bin/gh pr comment ...'`.
+- `gh gist edit <id> ...` was denied without the wrapper, its id taken for a file.
+
+### Added
+- These are now checked as posts: `gh discussion create|edit|comment`, `gh pr revert`,
+  `gh issue artifact create|edit`, `gh agent-task create`, `gh project copy|field-create`,
+  `gh gist rename`, `gh repo rename`.
+- `gh release upload` is denied, like `gh release create`.
+- An option ccguard does not know, such as one of a later gh, is read both ways: the word after
+  it is checked as a text, and as the next option.
+- `tests/check_gh_flags.py` compares the table of options with the gh that is installed.
+- README: how to tell whether the wrapper is in place, and that a running session does not pick
+  up the setting.
+
+### Changed
+- Without the wrapper, the posts above are denied when their text cannot be read first (a pipe,
+  `$(...)`, a path in a variable), like the others.
+
+### Verified
+- The table agrees with gh 2.108.0 (243 commands, 1,077 options).
+- 766 git and gh commands from past sessions and 4,000 joined at random, as text: no verdict or
+  message differs from 0.4.0; with the wrapper in force, no verdict of 3,766 does. The texts and
+  files read from the 317 gh calls among the past commands are the same.
+- 40,000 random argument lists made from the table of the 36 posts: no text or file is missed.
+  0.4.0 did not take about 25,800 of them for a post, and missed a text or file in over 3,000
+  more.
+
+### Known
+- Not checked: the inputs of `gh workflow run`, `gh secret set`, keys, `gh pr update-branch`,
+  aliases and extensions you have added to gh.
+- `--template` of `gh pr create` and `gh issue create` is the name of a template, not a file, so
+  only the name is checked. 0.4.0 listed it as a file.
+- A URL in a shell variable is seen only by the wrapper.
+- `--attach` of a file over 20 MB is denied, like any file too large to check.
+- `gh release create --help` and the like are denied too.
+- Forms 10 to 17 of #7 are as before. Not tried on macOS, or with Claude's PowerShell tool.
+
 ## [0.4.0] - 2026-12-26
 
 ### Added
